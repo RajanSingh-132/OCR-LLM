@@ -47,11 +47,3 @@ htmlcov/
 uploads/
 tmp/
 *.tmp
-*.zip
-.zip
-.zip/
-
-
-# AFM alert watcher repeat counters (per server)
-app/monitoring/alert_state.json
-app/monitoring/alert_state.json.tmp

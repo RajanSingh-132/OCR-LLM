@@ -39,49 +39,13 @@ TENANT_DB_PREFIX = os.environ.get("TENANT_DB_PREFIX", "")
 _CORPORATE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
 
 
-def new_tenant_user_message() -> str:
-    """User-facing copy the first time a corporate_id is seen (DB just created)."""
-    return (
-        "Welcome! 😊 I'm getting your order, trip and invoice data ready for the "
-        "very first time. This happens only once and takes just a few minutes. "
-        "Please ask me again shortly, and I'll be all set to help you!"
-    )
-
-
 def pending_tenant_user_message(corporate_id: str) -> str:
-    """User-facing copy while the company's first 3-month load is running."""
+    """User-facing copy when company data is not provisioned yet."""
     cid = (corporate_id or "").strip() or "this company"
     return (
-        f"I'm analyzing your data and preparing the response. Please wait a moment! "
+        f"We are working on the data for corporate ID {cid}. "
         "I'll be with you shortly! 😊"
     )
-
-
-# Written by the live sync (app/sync/initial_load.py) in <tenant DB>.sync_state.
-_SYNC_STATE_COLLECTION = "sync_state"
-# Payload domain ("orders") -> sync domain ("order").
-_SYNC_DOMAIN = {"orders": "order", "trips": "trip", "invoices": "invoice"}
-# (database, domain) pairs whose first load finished; once ready, always ready.
-_ready: set = set()
-
-
-def is_domain_data_ready(database: str, domain: str) -> bool:
-    """True once the live sync finished this domain's first 3-month load for
-    the tenant. A later reload (catch-up limit / reset script) does not make
-    it "not ready" again, because the old data is still there."""
-    sync_domain = _SYNC_DOMAIN.get(domain)
-    if sync_domain is None or (database, domain) in _ready:
-        return True
-    from app.mongo_client import get_mongo_client
-
-    doc = get_mongo_client()[database][_SYNC_STATE_COLLECTION].find_one(
-        {"_id": {"$in": [f"{sync_domain}_data_ready",
-                         f"{sync_domain}_live_api_initial_load"]}},
-        {"_id": 1},
-    )
-    if doc is not None:
-        _ready.add((database, domain))
-    return doc is not None
 
 
 class InvalidCorporateIdError(ValueError):
@@ -137,34 +101,12 @@ def _database_name(corporate_id: str) -> str:
 
 def verify_tenant_database_exists(corporate_id: str, database: str) -> None:
     """
-    Ensure the mapped Mongo database exists.
-
-    A corporate_id seen for the first time gets its database created now
-    (same name, with Avaal_order / Avaal_trip / Avaal_invoice); the live sync
-    picks every such database up on its next cycle and loads the last 3
-    months. That first call gets the welcome message.
+    Ensure the mapped Mongo database already exists.
+    Does NOT create anything — corporate_id must match a pre-provisioned DB.
     """
     from app.mongo_client import get_mongo_client, list_mongo_database_names
-    from app.tenants.provisioning import ensure_tenant
 
     get_mongo_client().admin.command("ping")
-    if not TENANT_DB_PREFIX and database == corporate_id:
-        try:
-            if ensure_tenant(corporate_id) == "created":
-                # The DB may have been deleted and created again: forget any
-                # cached "ready" state of the old one.
-                for key in [k for k in _ready if k[0] == database]:
-                    _ready.discard(key)
-                raise InvalidCorporateIdError(
-                    corporate_id,
-                    reason="tenant_database_created",
-                    user_message=new_tenant_user_message(),
-                )
-        except InvalidCorporateIdError:
-            raise
-        except Exception:  # noqa: BLE001 - fall back to the plain existence check
-            logger.exception("Could not provision tenant %s", corporate_id)
-
     existing = set(list_mongo_database_names())
     if database not in existing:
         logger.warning(
@@ -179,30 +121,18 @@ def verify_tenant_database_exists(corporate_id: str, database: str) -> None:
         )
 
 
-def get_tenant_config(
-    corporate_id: str, *, verify_exists: bool = True, domain: str | None = None
-) -> TenantConfig:
+def get_tenant_config(corporate_id: str, *, verify_exists: bool = True) -> TenantConfig:
     """
-    Map corporate_id -> Mongo database (same name, optional prefix/override).
+    Map corporate_id -> existing Mongo database (same name, optional prefix/override).
 
-    If verify_exists=True (default):
-      - new corporate_id -> database created, welcome message raised
-      - domain given ("orders" / "trips" / "invoices") and its first 3-month
-        load is still running -> "working on the data" message raised
+    Does NOT create databases or collections. If verify_exists=True (default),
+    raises when the mapped database is missing on the server.
     """
     corporate_id = validate_corporate_id(corporate_id)
     database = _database_name(corporate_id)
 
     if verify_exists:
         verify_tenant_database_exists(corporate_id, database)
-        if domain and not is_domain_data_ready(database, domain):
-            logger.info("Tenant data still loading: corporate_id=%s domain=%s",
-                        corporate_id, domain)
-            raise InvalidCorporateIdError(
-                corporate_id,
-                reason="tenant_data_loading",
-                user_message=pending_tenant_user_message(corporate_id),
-            )
 
     logger.info(
         "Tenant matched: corporate_id=%s database=%s collections=%s",

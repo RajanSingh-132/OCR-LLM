@@ -19,9 +19,6 @@ logger = logging.getLogger("api")
 
 from fastapi.openapi.utils import get_openapi
 
-# A new corporate_id in a payload gets its Mongo DB created on its first
-# question (app/tenants/mapping.py -> app/tenants/provisioning.py).
-
 # Initialize FastAPI application
 app = FastAPI(title="ocr")
 
@@ -39,7 +36,7 @@ def custom_openapi():
     if app.openapi_schema:
         return app.openapi_schema
     openapi_schema = get_openapi(
-        title="AFM-AI",
+        title="ocr",
         version="0.1.0",
         routes=app.routes,
     )

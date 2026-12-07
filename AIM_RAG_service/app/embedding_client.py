@@ -1,8 +1,4 @@
-import logging
 import os
-import random
-import threading
-import time
 import boto3
 from botocore.config import Config as BotoConfig
 # from langchain_groq import ChatGroq  # disabled: vision + JSON use Anthropic Sonnet
@@ -23,51 +19,13 @@ _xai_llm_cache = None
 XAI_API_KEY = os.environ.get("XAI_API_KEY", "")
 XAI_MODEL = os.environ.get("XAI_MODEL", "")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-ANTHROPIC_LLM_MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-5-5")
+ANTHROPIC_LLM_MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-4-5")
 PLANNER_LLM_MODEL = os.environ.get("PLANNER_LLM_MODEL", "claude-haiku-4-5-20251001")
 BEDROCK_MODEL = os.environ.get("bedrockmodel", "amazon.titan-embed-text-v2:0")
 BEDROCK_ACCESS_KEY = os.environ.get("accesskey", "")
 BEDROCK_SECRET_KEY = os.environ.get("secretaccesskey", "")
 BEDROCK_REGION = os.environ.get("awsregion", "us-east-1")
 BEDROCK_MAX_POOL_CONNECTIONS = int(os.environ.get("BEDROCK_MAX_POOL_CONNECTIONS", "130"))
-
-# Max Bedrock embedding calls running at the same time in THIS process, shared
-# by every tenant thread of the sync (order/trip/invoice). Companies can sync in
-# parallel while the total load on the Bedrock quota stays at this number.
-BEDROCK_MAX_CONCURRENT = max(1, int(os.environ.get("BEDROCK_MAX_CONCURRENT", "2")))
-bedrock_slot = threading.BoundedSemaphore(BEDROCK_MAX_CONCURRENT)
-
-# When Bedrock answers "ThrottlingException / Too many requests", wait and try
-# again: 5s, 10s, 20s, 40s, then 60s each time (the per-minute quota resets),
-# up to BEDROCK_THROTTLE_RETRIES times before giving up on that record.
-BEDROCK_THROTTLE_RETRIES = max(0, int(os.environ.get("BEDROCK_THROTTLE_RETRIES", "10")))
-_THROTTLE_FIRST_WAIT = 5.0
-_THROTTLE_MAX_WAIT = 60.0
-_embed_logger = logging.getLogger("app.embedding_client")
-
-
-def _is_throttling_error(exc: Exception) -> bool:
-    msg = str(exc)
-    return "ThrottlingException" in msg or "Too many requests" in msg or "TooManyRequests" in msg
-
-
-def embed_with_throttle_retry(embeddings, text: str):
-    """embed_query() inside the process-wide bedrock_slot, retrying throttled
-    calls with a growing wait. The wait happens OUTSIDE the slot, so a waiting
-    record does not block other calls. Any other error is raised as-is."""
-    wait = _THROTTLE_FIRST_WAIT
-    for attempt in range(1, BEDROCK_THROTTLE_RETRIES + 2):
-        try:
-            with bedrock_slot:
-                return embeddings.embed_query(text)
-        except Exception as exc:  # noqa: BLE001
-            if not _is_throttling_error(exc) or attempt > BEDROCK_THROTTLE_RETRIES:
-                raise
-            pause = min(wait, _THROTTLE_MAX_WAIT) * random.uniform(0.8, 1.2)
-            _embed_logger.warning("Bedrock throttled; retry %d/%d in %.0fs",
-                                  attempt, BEDROCK_THROTTLE_RETRIES, pause)
-            time.sleep(pause)
-            wait *= 2
 
 
 def get_embeddings():
@@ -123,7 +81,7 @@ def get_anthropic_llm():
         _anthropic_llm_cache = ChatAnthropic(
             model=ANTHROPIC_LLM_MODEL,
             anthropic_api_key=ANTHROPIC_API_KEY,
-            # temperature=0.0,
+            temperature=0.0,
         )
         print(f"[pdf_extract] get_anthropic_llm() ready — model={ANTHROPIC_LLM_MODEL}")
     return _anthropic_llm_cache
