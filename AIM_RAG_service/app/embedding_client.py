@@ -5,26 +5,25 @@ import threading
 import time
 import boto3
 from botocore.config import Config as BotoConfig
-# from langchain_groq import ChatGroq  # disabled: vision + JSON use Anthropic Sonnet
-from langchain_xai import ChatXAI  # /orders/ask final-answer + fallback LLM
-from langchain_anthropic import ChatAnthropic
+from langchain_groq import ChatGroq
 from langchain_aws import BedrockEmbeddings
 from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), ".env"))
 
 _embeddings_cache = None
-_llm_cache = None
-_vision_llm_cache = {}
-_anthropic_llm_cache = None
-_planner_llm_cache = None
-_xai_llm_cache = None
+_llm_cache = {}
 
-XAI_API_KEY = os.environ.get("XAI_API_KEY", "")
-XAI_MODEL = os.environ.get("XAI_MODEL", "")
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-ANTHROPIC_LLM_MODEL = os.environ.get("LLM_MODEL", "claude-sonnet-5-5")
-PLANNER_LLM_MODEL = os.environ.get("PLANNER_LLM_MODEL", "claude-haiku-4-5-20251001")
+# Single chat LLM provider for the whole service: Groq.
+# GROQ_MODEL        — text model (JSON extract, /ask answers, intent, domain
+#                     detect, query planners, analytics)
+# GROQ_VISION_MODEL — image-capable model (vision OCR of scanned pages)
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+LLM_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+VISION_LLM_MODEL = os.environ.get(
+    "GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"
+)
+
 BEDROCK_MODEL = os.environ.get("bedrockmodel", "amazon.titan-embed-text-v2:0")
 BEDROCK_ACCESS_KEY = os.environ.get("accesskey", "")
 BEDROCK_SECRET_KEY = os.environ.get("secretaccesskey", "")
@@ -98,107 +97,37 @@ def get_embeddings():
     return _embeddings_cache
 
 
-def get_models():
-    """Return (embeddings, llm). Embeddings=Bedrock; LLM=Anthropic Sonnet."""
-    global _llm_cache
-    embeddings = get_embeddings()
-    if _llm_cache is None:
-        _llm_cache = get_anthropic_llm()
-        print(
-            "[pdf_extract] get_models() ready — Bedrock embeddings + "
-            f"Claude LLM ({ANTHROPIC_LLM_MODEL})"
-        )
-
-    return embeddings, _llm_cache
-
-
-def get_anthropic_llm():
-    """Anthropic Claude Sonnet — JSON extract + /orders/ask + vision OCR."""
-    global _anthropic_llm_cache
-    if _anthropic_llm_cache is None:
-        if not ANTHROPIC_API_KEY:
-            raise ValueError(
-                "ANTHROPIC_API_KEY is not set. Add it in .env for Claude extract/ask/vision."
-            )
-        _anthropic_llm_cache = ChatAnthropic(
-            model=ANTHROPIC_LLM_MODEL,
-            anthropic_api_key=ANTHROPIC_API_KEY,
-            # temperature=0.0,
-        )
-        print(f"[pdf_extract] get_anthropic_llm() ready — model={ANTHROPIC_LLM_MODEL}")
-    return _anthropic_llm_cache
-
-
-def get_planner_llm():
-    """Faster/cheaper Claude model for LLM query planners (JSON-plan
-    generation only — order/trip/invoice query_planner.py). Falls back to
-    the main Sonnet client if this model can't be reached (e.g. not enabled
-    on the account yet), so the planner keeps working either way — just
-    without the speed-up."""
-    global _planner_llm_cache
-    if _planner_llm_cache is None:
-        if not ANTHROPIC_API_KEY:
-            raise ValueError(
-                "ANTHROPIC_API_KEY is not set. Add it in .env for Claude extract/ask/vision."
-            )
-        try:
-            candidate = ChatAnthropic(
-                model=PLANNER_LLM_MODEL,
-                anthropic_api_key=ANTHROPIC_API_KEY,
-                temperature=0.0,
-            )
-            candidate.invoke("ping")  # fail fast here, not on the first real question
-            _planner_llm_cache = candidate
-            print(f"[planner] fast planner LLM ready — model={PLANNER_LLM_MODEL}")
-        except Exception as exc:
-            print(
-                f"[planner] {PLANNER_LLM_MODEL} unavailable ({exc}); "
-                f"falling back to {ANTHROPIC_LLM_MODEL} for the planner"
-            )
-            _planner_llm_cache = get_anthropic_llm()
-    return _planner_llm_cache
-
-
-def get_xai_llm():
-    """
-    xAI Grok — the LLM for /orders/ask(/stream): final-answer generation
-    (rag_engine.py), intent-classify fallback (intent.py), domain-detect
-    fallback (domains/detect.py), and the dynamic-analytics fallback
-    (dynamic_analytics.py) all use this client. Query planners
-    (order/trip/invoice) stay on get_planner_llm() (Claude Haiku) —
-    unchanged.
-    """
-    global _xai_llm_cache
-    if _xai_llm_cache is None:
-        if not XAI_API_KEY:
-            raise ValueError(
-                "XAI_API_KEY is not set. Add it in .env for the /orders/ask LLM."
-            )
-        _xai_llm_cache = ChatXAI(
-            model_name=XAI_MODEL,
-            xai_api_key=XAI_API_KEY,
+def _get_chat_llm(model_name: str):
+    """Groq chat client, cached per model name."""
+    if model_name not in _llm_cache:
+        if not GROQ_API_KEY:
+            raise ValueError("GROQ_API_KEY is not set. Add it in .env.")
+        _llm_cache[model_name] = ChatGroq(
+            model=model_name,
+            api_key=GROQ_API_KEY,
             temperature=0.0,
             max_retries=1,
         )
-        print(f"[xai] get_xai_llm() ready — model={XAI_MODEL}")
-    return _xai_llm_cache
+        print(f"[llm] chat model ready — model={model_name}")
+    return _llm_cache[model_name]
+
+
+def get_llm():
+    """The service's text LLM — JSON extract, /ask answers, intent, domain
+    detect, query planners and analytics all use this client."""
+    return _get_chat_llm(LLM_MODEL)
+
+
+def get_models():
+    """Return (embeddings, llm). Embeddings=Bedrock; LLM=get_llm()."""
+    return get_embeddings(), get_llm()
 
 
 def get_vision_model_names():
-    """Vision model — Anthropic Sonnet only (Groq removed)."""
-    return [ANTHROPIC_LLM_MODEL]
+    """Model names tried, in order, for vision OCR."""
+    return [VISION_LLM_MODEL]
 
 
 def get_vision_llm(model_name: str = None):
-    """Vision OCR — Anthropic Claude Sonnet (same client as JSON extract)."""
-    global _vision_llm_cache
-    model_name = model_name or ANTHROPIC_LLM_MODEL
-
-    if model_name not in _vision_llm_cache:
-        # Same ChatAnthropic client accepts multimodal image messages
-        _vision_llm_cache[model_name] = get_anthropic_llm()
-        print(
-            f"[pdf_extract] get_vision_llm() ready — "
-            f"Claude vision model={model_name}"
-        )
-    return _vision_llm_cache[model_name]
+    """Vision OCR client (accepts multimodal image messages)."""
+    return _get_chat_llm(model_name or VISION_LLM_MODEL)

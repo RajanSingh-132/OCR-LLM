@@ -4,7 +4,7 @@ domain of ``/api/v1/orders/ask``. The regex engine
 (``app/domains/rules/trips.py`` + ``app/order_ask/trip_analytics.py``) stays
 wired as an automatic fallback.
 
-One Claude call reads the question + conversation history + a live sampled
+One LLM call reads the question + conversation history + a live sampled
 schema of ``Avaal_trip`` and returns a strict JSON ``TripQueryPlan``:
 
     task      lookup | list | aggregate | compare | percentage | conversation
@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Optional
 
 from langchain_core.prompts import PromptTemplate
 
-from app.embedding_client import get_planner_llm, get_xai_llm
+from app.embedding_client import get_llm
 from app.Ai_Assistant.config import checkpoint
 from app.Ai_Assistant.guards import PERIOD_NAMES, apply_period_guard, period_guard_context
 from app.Ai_Assistant.Trips.trip_productivity import (
@@ -408,8 +408,7 @@ JSON:"""
 
 
 def _plan_llm(question: str, history: str, schema: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    # llm = get_planner_llm()  # Claude Haiku — disabled, kept for rollback
-    llm = get_xai_llm()
+    llm = get_llm()
     chain = PromptTemplate.from_template(_PLANNER_PROMPT) | llm
     raw = chain.invoke(
         {

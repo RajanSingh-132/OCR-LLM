@@ -62,7 +62,7 @@ app.openapi = custom_openapi
 @app.get("/api/v1/health")
 async def health():
     """
-    Warm-up / keep-alive ping — no Mongo, no Bedrock, no Anthropic call.
+    Warm-up / keep-alive ping — no Mongo, no Bedrock, no LLM call.
 
     Call this (from the frontend on AI-assistant panel open, and/or from an
     external cron pinger) to force Vercel to spin up / keep warm the
@@ -122,7 +122,7 @@ async def upload_pdf_dynamic_extract(
         print(f"[pdf_extract] file.read() done — {len(file_bytes)} bytes")
 
         # 1. Dynamically extract JSON from PDF purely in-memory
-        # (Claude Sonnet vision OCR if needed → Claude Sonnet JSON — no MongoDB dependency)
+        # (vision OCR if needed → LLM JSON extract — no MongoDB dependency)
         parsed_json = await extract_dynamic_kv_from_pdf_async(
             file_bytes=file_bytes,
             filename=file.filename
@@ -148,7 +148,7 @@ async def upload_pdf_dynamic_extract(
         "extracted_json": parsed_json
     }
 
-# ==================== ORDER MANAGEMENT API (Avaal_order + Anthropic) ====================
+# ==================== ORDER MANAGEMENT API (Avaal_order + LLM) ====================
 
 class OrderQuery(BaseModel):
     question: str
@@ -210,7 +210,7 @@ _STREAM_SENTINEL = object()
 
 async def _sse_from_sync_generator(sync_gen_factory):
     """
-    Bridges a blocking sync generator (Mongo + Bedrock + Claude .stream() calls)
+    Bridges a blocking sync generator (Mongo + Bedrock + LLM .stream() calls)
     into an async generator the event loop can await on, without blocking it.
 
     A worker thread drives the sync generator and pushes each event onto a
@@ -258,7 +258,7 @@ async def ask_order_question_stream(query: OrderQuery):
                                               keep memory) — sent once, last
       {"type": "error", "error": "..."}    — sent instead of "final" on failure
 
-    Everything before the last Claude call (tenant/session resolve, query
+    Everything before the last LLM call (tenant/session resolve, query
     planner, Mongo retrieval/tools) still runs to completion first — only the
     final answer-generation call actually streams token-by-token.
     """

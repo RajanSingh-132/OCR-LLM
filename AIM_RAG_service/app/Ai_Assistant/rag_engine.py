@@ -7,7 +7,7 @@ Flow:
 3) Understand intent
 4) Extract entities (accurate lists + follow-ups)
 5) Plan + run tools (power-user Q&A)
-6) Anthropic answer with length matched to question
+6) LLM answer with length matched to question
 7) Save turn + print terminal checkpoints
 """
 from __future__ import annotations
@@ -18,7 +18,7 @@ from typing import Any, Dict, Optional
 
 from langchain_core.prompts import PromptTemplate
 
-from app.embedding_client import get_anthropic_llm, get_xai_llm
+from app.embedding_client import get_llm
 from app.Ai_Assistant.calculation_engine import (
     format_calculation_result_for_context,
     list_formula_catalog_for_prompt,
@@ -114,12 +114,12 @@ def _is_affirmation_followup(question: str, turns: list) -> str:
         return prev_user
     return ""
 
-def _invoke_anthropic(
+def _invoke_llm(
     prompt_text: str,
     variables: Dict[str, Any],
     max_tokens: int = 300,
 ) -> str:
-    llm = get_anthropic_llm()
+    llm = get_llm()
     try:
         llm_bound = llm.bind(max_tokens=max(32, int(max_tokens)))
     except Exception:
@@ -132,13 +132,13 @@ def _invoke_anthropic(
 _WORD_RE = re.compile(r"\S+\s+")
 
 
-def _invoke_anthropic_stream(
+def _invoke_llm_stream(
     prompt_text: str,
     variables: Dict[str, Any],
     max_tokens: int = 300,
 ):
     """
-    Same call as _invoke_anthropic but yields the answer word-by-word (each
+    Same call as _invoke_llm but yields the answer word-by-word (each
     piece = one word + its trailing whitespace) instead of the LLM's raw,
     multi-word network chunks — gives a smooth one-word-at-a-time typing
     effect on the client.
@@ -147,13 +147,8 @@ def _invoke_anthropic_stream(
     once, or a partial word split across pieces) — buffer them and only emit
     a word once we've seen the whitespace after it, so a word is never split
     across two SSE events.
-
-    Final-answer model: xAI Grok (see get_xai_llm()) — swapped in from Claude
-    Sonnet. The Claude implementation is commented out below for a quick
-    rollback (just swap which line runs).
     """
-    # llm = get_anthropic_llm()  # Claude Sonnet — disabled, kept for rollback
-    llm = get_xai_llm()
+    llm = get_llm()
     try:
         llm_bound = llm.bind(max_tokens=max(32, int(max_tokens)))
     except Exception:
@@ -272,7 +267,7 @@ def _answer_order_question_gen(
     collection — directly; see app/domains/registry.py COLLECTION_TO_DOMAIN.
 
     Yields events while it runs:
-      {"type": "chunk", "text": "..."}   — a piece of the answer as Claude streams it
+      {"type": "chunk", "text": "..."}   — a piece of the answer as the LLM streams it
       {"type": "final", "response": {...}} — the full response dict (same shape the
                                               non-streaming API has always returned),
                                               yielded exactly once, last.
@@ -569,7 +564,7 @@ def _answer_order_question_gen(
                     precomputed_tool_result = None
 
         if planner_plan is None and not fast_path_hit:
-            # 2b) Understand intent (regex + Claude fallback)
+            # 2b) Understand intent (regex + LLM fallback)
             intent_info = understand_question(effective_question, history=history)
             intent = intent_info.get("intent") or "open_qa"
             style = intent_info.get("response_style") or "medium"
@@ -711,7 +706,7 @@ def _answer_order_question_gen(
             else:
                 # Fast path: short greeting prompt only — no DB, no heavy CORE policy.
                 parts = []
-                for piece in _invoke_anthropic_stream(
+                for piece in _invoke_llm_stream(
                     domain_prompts.greeting,
                     {"question": question},
                     max_tokens=min(max_tokens, 120),
@@ -794,7 +789,7 @@ def _answer_order_question_gen(
         if not context_blocks:
             checkpoint("ROUTE", "no context — clarify")
             parts = []
-            for piece in _invoke_anthropic_stream(
+            for piece in _invoke_llm_stream(
                 domain_prompts.greeting,
                 {"question": effective_question, "history": history},
                 max_tokens=min(max_tokens, 120),
@@ -841,15 +836,15 @@ def _answer_order_question_gen(
         lookup_mod = get_lookup_module(domain)
         lookup_intents = {lookup_mod.intent_name, "order_lookup", "invoice_lookup", "trip_lookup"}
 
-        # List replies need more room so Claude can write all returned rows.
+        # List replies need more room so the LLM can write all returned rows.
         if mode == "list" and list_payload:
             returned = int(list_payload.get("returned") or 0)
             max_tokens = max(max_tokens, min(2500, 200 + returned * 90))
 
         try:
             # Always LLM: intent already understood; context from DB tools;
-            # Claude formats the user-facing answer (no direct DB dump).
-            checkpoint("LLM", "Anthropic answer", mode=mode, domain=domain, max_tokens=max_tokens)
+            # The LLM formats the user-facing answer (no direct DB dump).
+            checkpoint("LLM", "LLM answer", mode=mode, domain=domain, max_tokens=max_tokens)
             if calc_payload and mode == "calculation" and not matches:
                 formula_prompt = domain_prompts.formula or ORDER_FORMULA_PROMPT
                 stream_prompt = formula_prompt
@@ -887,14 +882,14 @@ def _answer_order_question_gen(
                 }
 
             parts = []
-            for piece in _invoke_anthropic_stream(
+            for piece in _invoke_llm_stream(
                 stream_prompt, stream_vars, max_tokens=max_tokens
             ):
                 parts.append(piece)
                 yield {"type": "chunk", "text": piece}
             answer = "".join(parts)
         except Exception as exc:
-            logger.error("Anthropic answer failed: %s", exc, exc_info=True)
+            logger.error("LLM answer failed: %s", exc, exc_info=True)
             checkpoint("LLM", "FAILED", error=str(exc))
             raise
 

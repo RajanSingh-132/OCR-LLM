@@ -41,8 +41,6 @@ import json
 from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), ".env"))
 
-# GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")  # Commented out: replaced by Anthropic
-
 # AWS Bedrock Configuration
 BEDROCK_MODEL = os.environ.get("bedrockmodel", "amazon.titan-embed-text-v2:0")
 BEDROCK_ACCESS_KEY = os.environ.get("accesskey", "")
@@ -87,10 +85,10 @@ SUPPORTED_DATA_EXTENSIONS = {".json", ".txt"}
 
 from app.embedding_client import (
     get_models,
-    get_anthropic_llm,
+    get_llm,
     get_vision_llm,
     get_vision_model_names,
-    ANTHROPIC_LLM_MODEL,
+    LLM_MODEL,
 )
 from app.mongo_client import get_mongo_collection, _to_python_types
 from app.rag_retrieval import get_vectorstore
@@ -173,7 +171,7 @@ def _normalize_image_bytes_for_vision(image_bytes: bytes, filename: str = None):
     try:
         with Image.open(bio) as img:
             img.load()
-            # Claude vision accepts common RGB/RGBA PNG reliably.
+            # Vision models accept common RGB/RGBA PNG reliably.
             if img.mode not in ("RGB", "RGBA"):
                 img = img.convert("RGB")
             out = io.BytesIO()
@@ -211,7 +209,7 @@ def _extract_text_from_image(image_path: str = None, image_bytes: bytes = None, 
             )
         except Exception as norm_err:
             print(f"Image normalize skipped/failed for {source_name}: {norm_err}")
-            # Avoid sending clearly invalid bytes to Claude vision.
+            # Avoid sending clearly invalid bytes to the vision model.
             raise ValueError(f"invalid image data: {norm_err}") from norm_err
 
         image_data = base64.b64encode(normalized_bytes).decode("utf-8")
@@ -236,7 +234,7 @@ def _extract_text_from_image(image_path: str = None, image_bytes: bytes = None, 
             ]
         )
 
-        # Vision OCR: Anthropic Claude Sonnet only (Groq removed).
+        # Vision OCR: VISION_LLM_MODEL (see embedding_client).
         last_error = None
         response = None
         used_provider = None
@@ -244,18 +242,18 @@ def _extract_text_from_image(image_path: str = None, image_bytes: bytes = None, 
             try:
                 vision_llm = get_vision_llm(model_name)
                 response = vision_llm.invoke([message])
-                used_provider = f"Claude:{model_name}"
+                used_provider = f"vision:{model_name}"
                 break
             except Exception as model_error:
                 last_error = model_error
                 print(
-                    f"Image OCR failed with Claude vision model '{model_name}': "
+                    f"Image OCR failed with vision model '{model_name}': "
                     f"{model_error}"
                 )
 
         if response is None:
             raise last_error or RuntimeError(
-                "No Claude vision model could extract image text."
+                "No vision model could extract image text."
             )
 
         extracted = _response_text(response).strip()
@@ -466,7 +464,7 @@ def _load_file_pages(file_path: str = None, file_bytes: bytes = None, filename: 
 
             if tier2_ocr_text:
                 # Do NOT replace a rich text layer with OCR-only (OCR can be longer but
-                # messier and causes Claude to null most JSON fields).
+                # messier and causes the LLM to null most JSON fields).
                 # Rich text → keep text layer + append OCR (logo/brand from images).
                 # Sparse text (scanned) → OCR primary.
                 real_words = [w for w in text_layer.split() if len(w) > 1]
@@ -1195,9 +1193,8 @@ def _sanitize_extracted_commodity(parsed):
 def _response_text(response) -> str:
     """Return only the text blocks of an LLM reply.
 
-    Newer Claude models (e.g. claude-sonnet-5-5) think by default, so the reply
-    holds a thinking block plus a text block and LangChain returns
-    `response.content` as a list of dicts instead of a plain string.
+    Some models return a reasoning block plus a text block, and LangChain
+    then gives `response.content` as a list of dicts instead of a plain string.
     """
     content = response.content if hasattr(response, "content") else str(response)
     if isinstance(content, list):
@@ -1329,28 +1326,28 @@ def extract_dynamic_kv_from_pdf_sync(file_path: str = None, file_bytes: bytes = 
             print(f"[pdf_extract] extract STOPPED — no text in {source_name}")
             return {"error": f"No text could be extracted from '{source_name}'. The file may be corrupted or empty."}
 
-        # JSON extract: Claude via LLM_MODEL (Groq text path not used). Flow unchanged.
-        anthropic_llm = get_anthropic_llm()
+        # JSON extract: text LLM (LLM_MODEL).
+        llm = get_llm()
         prompt = PromptTemplate.from_template(DYNAMIC_EXTRACTION_PROMPT)
         extract_vars = {"text": full_text[:12000]}
 
 
         try:
             print(
-                f"[pdf_extract] Claude JSON extract start — "
-                f"model={ANTHROPIC_LLM_MODEL}, doc_chars={len(extract_vars['text'])}"
+                f"[pdf_extract] LLM JSON extract start — "
+                f"model={LLM_MODEL}, doc_chars={len(extract_vars['text'])}"
             )
             try:
-                llm_bound = anthropic_llm.bind(max_tokens=4096)
+                llm_bound = llm.bind(max_tokens=4096)
             except Exception:
-                llm_bound = anthropic_llm
+                llm_bound = llm
             response = (prompt | llm_bound).invoke(extract_vars)
             print(
-                f"[pdf_extract] Claude JSON extract done — "
-                f"model={ANTHROPIC_LLM_MODEL}"
+                f"[pdf_extract] LLM JSON extract done — "
+                f"model={LLM_MODEL}"
             )
-        except Exception as claude_exc:
-            print(f"[pdf_extract] Claude JSON extract FAILED — {claude_exc}")
+        except Exception as llm_exc:
+            print(f"[pdf_extract] LLM JSON extract FAILED — {llm_exc}")
             raise
 
         text_response = _response_text(response)

@@ -1,7 +1,7 @@
 # LLM Prompt Templates and Guidelines for Order Management System
 
 DYNAMIC_EXTRACTION_PROMPT = """
-You are a strict logistics document data extractor (Claude).
+You are a strict logistics document data extractor.
 Map any order format (carrier/rate/load confirmation, pickup order, BOL, multi-stop) into the FIXED JSON below.
 Zero hallucination. Prefer null over guessing. Never invent names, addresses, weights, dates, amounts, or cubes-as-weight.
 Missing/unclear field → null. Copy values exactly as written (no paraphrase/normalize/translate/guess). Output JSON only — no markdown/commentary.
@@ -359,7 +359,7 @@ Example Freight 3736.00 + Fuel 30.00:
 No money/rate → exactly [{{"ratemethod":"Flat","rate_method_value":null,"total_value":null}}]. Never []. Do not invent fuel if no fuel line.
 
 === SELF-CHECK (RECHECK BEFORE FINAL JSON — MANDATORY) ===
-After extraction, Claude MUST re-audit the draft JSON against ALL guardrails; fix any violation; then output JSON only.
+After extraction, you MUST re-audit the draft JSON against ALL guardrails; fix any violation; then output JSON only.
 CUSTOMER: priority 1 Customer/Client/Account → 2 Bill To/Sold To → 3 logo → 4 TOP HEADER company with address → 5 null. If logo AND Bill To both present → customer = Bill To ONLY (never logo). NEVER from Shipper/Ship From/Pickup; Consignee/Ship To/Deliver To; Carrier line; CARRIER INFORMATION; Arranged With (unless also 1–2). On Carrier Confirmation: if customer == CARRIER INFORMATION company (e.g. EK NAAM SHIPPING CORP) → REJECT and replace with logo/header brand (e.g. Hawks TRANSPORTATION) when no Bill To/Customer label. Do not skip clear logo/header when Bill To is absent. Never invent.
 No company key. customer_order from CUST. PO / PO / Load# / header Carrier Confirmation # only — never Ship From / CARRIER INFORMATION name. salesman=person only. importer only if labeled IOR. Multiple commodities OR Appt/drop/Pallets/Weight lines → shipment is ARRAY of objects; each No.OfPackage/weight/delivery_time/delivery_location is a single string on that object (NEVER field-level arrays; NEVER grand-total-only weight when lines exist). Same pickup/delivery location → COPY same string onto every shipment object. ValueOfgoods=money; dimention=LxWxH only; PU: → pickup_refrence_no; DA: → delivery_refrence_no; notes≠refs; commodity MUST NOT be pcs/weight. fuel uses fuel* keys only.
 pickup_location & delivery_location: Canada/America/India only; city, state/province, country, pincode COMMA-SEPARATED string per object; multi stops → multi shipment objects (not location arrays, not one merged blob). Zero hallucination. Intent mapping ≥80%. Valid JSON only — send only after recheck passes.

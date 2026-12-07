@@ -11,7 +11,7 @@ from langchain_core.prompts import PromptTemplate
 
 from app.domains.prompts import DOMAIN_CLASSIFY_PROMPT
 from app.domains.registry import DEFAULT_DOMAIN, DOMAINS
-from app.embedding_client import get_anthropic_llm, get_xai_llm
+from app.embedding_client import get_llm
 from app.Ai_Assistant.config import checkpoint
 
 logger = logging.getLogger("domains.detect")
@@ -69,7 +69,7 @@ def detect_domain_local(question: str, *, history_hint: str = "") -> Tuple[str, 
     return domain, f"weak_keyword_scores={scores}", scores
 
 
-def classify_domain_with_anthropic(
+def classify_domain_with_llm(
     question: str,
     *,
     history: str = "(no prior turns)",
@@ -77,8 +77,7 @@ def classify_domain_with_anthropic(
 ) -> Dict[str, Any]:
     """Ask the LLM which collection domain the question belongs to."""
     checkpoint("DOMAIN", "LLM classify", question=(question or "")[:80])
-    # llm = get_anthropic_llm()  # Claude Sonnet — disabled, kept for rollback
-    llm = get_xai_llm()
+    llm = get_llm()
     try:
         llm = llm.bind(max_tokens=120)
     except Exception:
@@ -112,7 +111,7 @@ def classify_domain_with_anthropic(
 
     return {
         "domain": domain,
-        "reason": data.get("reason") or "anthropic_classify",
+        "reason": data.get("reason") or "llm_classify",
         "normalized_terms": data.get("normalized_terms") or "",
         "method": "llm",
     }
@@ -154,7 +153,7 @@ def detect_domain_detailed(
     Hybrid domain detection:
     1) Fast keyword path when a strong match exists (exact invoice/order/trip words).
     2) Sticky last_domain when user sends only a bare number/id after we asked for one.
-    3) Claude when keywords miss, tie, or only weak signals (typos: invoi, ord, trp).
+    3) LLM when keywords miss, tie, or only weak signals (typos: invoi, ord, trp).
     """
     local_domain, local_reason, scores = detect_domain_local(
         question, history_hint=history_hint
@@ -229,7 +228,7 @@ def detect_domain_detailed(
         return result
 
     try:
-        llm_result = classify_domain_with_anthropic(
+        llm_result = classify_domain_with_llm(
             question,
             history=chat_history or "(no prior turns)",
             last_domain=history_hint or "",
@@ -237,7 +236,7 @@ def detect_domain_detailed(
         result = {
             "domain": llm_result["domain"],
             "method": "llm",
-            "reason": llm_result.get("reason") or "anthropic_classify",
+            "reason": llm_result.get("reason") or "llm_classify",
             "normalized_terms": llm_result.get("normalized_terms") or "",
             "local_fallback": local_domain,
             "local_reason": local_reason,
@@ -253,7 +252,7 @@ def detect_domain_detailed(
         )
         return result
     except Exception as exc:
-        logger.error("Anthropic domain classify failed: %s", exc, exc_info=True)
+        logger.error("LLM domain classify failed: %s", exc, exc_info=True)
         fallback = local_domain if scores else DEFAULT_DOMAIN
         result = {
             "domain": fallback,

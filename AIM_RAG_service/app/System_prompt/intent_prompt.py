@@ -1,7 +1,7 @@
 """
 Unified INTENT + FILTER understanding prompt for Ask AI.
 
-Used when local regex rules miss — Claude returns intent AND structured filters
+Used when local regex rules miss — the LLM returns intent AND structured filters
 so Mongo tools can fetch the right CONTEXT for the answer LLM.
 """
 

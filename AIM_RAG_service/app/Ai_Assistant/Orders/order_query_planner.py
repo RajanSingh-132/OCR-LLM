@@ -3,7 +3,7 @@ LLM query planner for Avaal orders — the primary routing path for
 ``/api/v1/orders/ask`` (the regex engine in ``app/domains/rules/orders.py`` +
 ``app/order_ask/analytics.py`` stays wired as an automatic fallback).
 
-One Claude call reads the question + conversation history + a live sampled
+One LLM call reads the question + conversation history + a live sampled
 schema of ``Avaal_order`` and returns a strict JSON ``QueryPlan``:
 
     task      lookup | list | aggregate | compare | conversation | greeting | unsupported
@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional
 
 from langchain_core.prompts import PromptTemplate
 
-from app.embedding_client import get_planner_llm, get_xai_llm
+from app.embedding_client import get_llm
 from app.Ai_Assistant.config import checkpoint
 from app.Ai_Assistant.guards import (
     PERIOD_NAMES,
@@ -376,8 +376,7 @@ JSON:"""
 
 
 def _plan_llm(question: str, history: str, schema: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    # llm = get_planner_llm()  # Claude Haiku — disabled, kept for rollback
-    llm = get_xai_llm()
+    llm = get_llm()
     chain = PromptTemplate.from_template(_PLANNER_PROMPT) | llm
     raw = chain.invoke(
         {

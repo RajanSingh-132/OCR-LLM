@@ -72,7 +72,7 @@ def load_session(session_id: Optional[str], *, database: str) -> Dict[str, Any]:
 
 
 def format_history_for_prompt(turns: List[Dict[str, Any]], max_turns: int = 6) -> str:
-    """Compact chat history for Anthropic prompts."""
+    """Compact chat history for LLM prompts."""
     if not turns:
         return "(no prior turns)"
     lines = []

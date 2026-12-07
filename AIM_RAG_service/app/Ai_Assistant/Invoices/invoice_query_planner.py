@@ -4,7 +4,7 @@ LLM query planner for Avaal invoices — the primary routing path for the
 (``app/domains/rules/invoices.py`` + ``app/order_ask/invoice_analytics.py``)
 stays wired as an automatic fallback.
 
-One Claude call reads the question + conversation history + a live sampled
+One LLM call reads the question + conversation history + a live sampled
 schema of ``Avaal_invoice`` and returns a strict JSON ``InvoiceQueryPlan``:
 
     task      lookup | list | aggregate | compare | percentage | conversation
@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional
 
 from langchain_core.prompts import PromptTemplate
 
-from app.embedding_client import get_planner_llm, get_xai_llm
+from app.embedding_client import get_llm
 from app.Ai_Assistant.config import checkpoint
 from app.Ai_Assistant.guards import (
     PERIOD_NAMES,
@@ -304,8 +304,7 @@ JSON:"""
 
 
 def _plan_llm(question: str, history: str, schema: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    # llm = get_planner_llm()  # Claude Haiku — disabled, kept for rollback
-    llm = get_xai_llm()
+    llm = get_llm()
     chain = PromptTemplate.from_template(_PLANNER_PROMPT) | llm
     raw = chain.invoke(
         {

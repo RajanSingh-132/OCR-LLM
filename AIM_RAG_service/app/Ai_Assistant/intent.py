@@ -1,5 +1,5 @@
 """
-Intent understanding — common greetings + per-domain rules + Claude fallback.
+Intent understanding — common greetings + per-domain rules + LLM fallback.
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from langchain_core.prompts import PromptTemplate
 from app.domains.lookup import get_lookup_module
 from app.domains.rules import get_domain_rules
 from app.domains.rules.prompts import DOMAIN_INTENT_SUFFIX
-from app.embedding_client import get_anthropic_llm, get_xai_llm
+from app.embedding_client import get_llm
 from app.Ai_Assistant.calculation_engine import is_calculation_question
 from app.Ai_Assistant.config import checkpoint
 from app.Ai_Assistant.fuzzy_match import fuzzy_whole_message_match
@@ -134,7 +134,7 @@ def classify_intent_local(
     return None
 
 
-def classify_intent_with_anthropic(
+def classify_intent_with_llm(
     question: str,
     *,
     history: str = "(no prior turns)",
@@ -144,11 +144,10 @@ def classify_intent_with_anthropic(
     lookup = get_lookup_module(active)
     domain_hint = DOMAIN_INTENT_SUFFIX.get(active, "")
     domain_hint = domain_hint.replace("record_lookup", lookup.intent_name)
-    checkpoint("INTENT", "Anthropic classify (ambiguous)", domain=active, question=question[:80])
+    checkpoint("INTENT", "LLM classify (ambiguous)", domain=active, question=question[:80])
 
     prompt = INTENT_CLASSIFY_PROMPT + "\n" + domain_hint
-    # llm = get_anthropic_llm()  # Claude Sonnet — disabled, kept for rollback
-    llm = get_xai_llm()
+    llm = get_llm()
     chain = PromptTemplate.from_template(prompt) | llm
     raw = chain.invoke({"question": question, "history": history})
     text = raw.content if hasattr(raw, "content") else str(raw)
@@ -199,7 +198,7 @@ def classify_intent_with_anthropic(
         "response_style": style,
         "max_tokens_hint": int(data.get("max_tokens_hint") or max_tokens),
         "retrieve_k": retrieve_k,
-        "reason": data.get("reason") or "anthropic_classify",
+        "reason": data.get("reason") or "llm_classify",
     }
     if data.get("order_token"):
         result["order_token"] = data["order_token"]
@@ -246,17 +245,17 @@ def understand_question(
         return local
 
     try:
-        result = classify_intent_with_anthropic(question, history=history, domain=active)
+        result = classify_intent_with_llm(question, history=history, domain=active)
         checkpoint(
             "INTENT",
-            "anthropic result",
+            "LLM result",
             domain=active,
             intent=result.get("intent"),
             reason=result.get("reason"),
         )
         return result
     except Exception as exc:
-        logger.error("Anthropic intent failed: %s", exc, exc_info=True)
+        logger.error("LLM intent failed: %s", exc, exc_info=True)
         lookup = get_lookup_module(active)
         token = lookup.extract_token(question)
         return {
