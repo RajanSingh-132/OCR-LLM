@@ -1,0 +1,19 @@
+[Unit]
+Description=AFM - alert watcher (emails start/stop/crash, errors, recoveries)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__RUN_USER__
+# Needed to read the other services' logs from the systemd journal.
+SupplementaryGroups=systemd-journal
+WorkingDirectory=__APP_DIR__
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__APP_DIR__/.venv/bin/python -m app.monitoring.alert_watch
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

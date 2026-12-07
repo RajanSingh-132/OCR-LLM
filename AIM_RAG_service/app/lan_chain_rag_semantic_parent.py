@@ -258,8 +258,7 @@ def _extract_text_from_image(image_path: str = None, image_bytes: bytes = None, 
                 "No Claude vision model could extract image text."
             )
 
-        extracted = response.content if hasattr(response, "content") else str(response)
-        extracted = (extracted or "").strip()
+        extracted = _response_text(response).strip()
 
         if not extracted or extracted.upper() == "NO_TEXT_FOUND":
             print(
@@ -1193,6 +1192,23 @@ def _sanitize_extracted_commodity(parsed):
     return parsed
 
 
+def _response_text(response) -> str:
+    """Return only the text blocks of an LLM reply.
+
+    Newer Claude models (e.g. claude-sonnet-5-5) think by default, so the reply
+    holds a thinking block plus a text block and LangChain returns
+    `response.content` as a list of dicts instead of a plain string.
+    """
+    content = response.content if hasattr(response, "content") else str(response)
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content
+            if not isinstance(block, dict) or block.get("type") == "text"
+        )
+    return content or ""
+
+
 def _parse_llm_json_response(text_response: str):
     """
     Parse LLM output into a real JSON object (not a string with \\n escapes).
@@ -1337,7 +1353,7 @@ def extract_dynamic_kv_from_pdf_sync(file_path: str = None, file_bytes: bytes = 
             print(f"[pdf_extract] Claude JSON extract FAILED — {claude_exc}")
             raise
 
-        text_response = response.content if hasattr(response, "content") else str(response)
+        text_response = _response_text(response)
         parsed = _parse_llm_json_response(text_response)
         print(f"[pdf_extract] _parse_llm_json_response() done — {source_name}")
         print(f"[pdf_extract] extract_dynamic_kv_from_pdf_sync() complete — {source_name}")

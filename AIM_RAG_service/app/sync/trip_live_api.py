@@ -5,40 +5,42 @@ keeps MongoDB in sync with the latest PAGE_SIZE trip records.
   python -m app.sync.trip_live_api
   (or)  python app/sync/trip_live_api.py
 
-Runs forever until Ctrl+C. Tenants: CORPORATE_IDS (AFMQA, AFN01800), each
-sent as the `corporateid` header and synced in parallel (one thread per
-tenant). AFMQA's records are stored in the Mongo database "AFMQA"
-(DB_NAME_OVERRIDES); any other tenant goes to the database named after its
-corporate_id. The Postgres tenant list (app/tenants/tenant_provisioning.py)
-is no longer used.
+Runs forever until Ctrl+C. Tenants: every company database on the Mongo
+server, re-read each cycle; a new corporate_id in an AI API payload creates
+its database (app/tenants/provisioning.py; a non-empty CORPORATE_IDS overrides
+this for manual testing). Each is sent as the `corporateid` header; all
+tenants go on one queue drained by MAX_PARALLEL_TENANTS worker threads
+(app/sync/tenant_source.py). Each tenant's records go to the Mongo database
+named after its corporate_id.
 Same design as app/sync/order_live_api.py — see that file's docstring for
 the full rationale (crash-safety, 30s cadence, daily purge, parallel
 embedding).
 
+Normally run through app/sync/live_sync.py, which syncs each tenant
+order -> trip -> invoice in that order; this file's own main() syncs trips only.
+
 API contract (confirmed against a live browser request, NOT guessed):
-  POST https://beta.afmsuite.ai/api/Trip/gettriplist
+  POST https://beta.afmsuite.ai/api/Trip/search
   header: corporateid: <tenant>
-  body:   {"filter": {...}}   <- lowercase "filter" here (order's API needed
-          capital "Filter" — the two endpoints are NOT consistent, don't
-          copy one body shape onto the other).
-  response: {"total_count": N, "detailstrips": "[ ...JSON string... ]", ...}
-          the trip records are inside "detailstrips" (not "details"), and
-          the whole response may itself be wrapped in a 1-element JSON
-          array — see fetch_latest_trips() for the unwrap.
+  body:   SEARCH_BODY (same as the AFM web UI sends)
+  response: {success, errorMessage, totalCount, page, pageSize, totalPages,
+             results: [ ...trip records... ]}
 
-USE_API_DATE_FILTER is OFF by default here: the working curl we captured had
-isdatefilterapplicable=false and we don't yet know a confirmed datetype code
-for trips (order's was "CD"/"OD" — trip's equivalent hasn't been verified).
-Leaving it off is safe: PAGE_SIZE is tiny (15) so we always just take the
-most-recently-modified trips and let the client-side `is_recent_record`
-check filter out anything older than RECENT_MONTHS.
+Initial load: the first time a tenant is seen (no initial-load flag in its
+sync_state collection), its trips are pulled in pages of
+INITIAL_LOAD_PAGE_SIZE (200) instead of PAGE_SIZE (15); see
+app/sync/initial_load.py. After that, the regular flow below is used.
 
-Each cycle, PER TENANT (in parallel):
-  1. POST gettriplist (header corporateid: <tenant>, body {"filter": {...}},
-     pageno=1, pagesize=PAGE_SIZE) -> the PAGE_SIZE most recent records.
+The API ignores fromDate/toDate while dateType is "" (as the web UI sends
+it), so the client-side `is_recent_record` check is what limits records to
+the last RECENT_MONTHS months.
+
+Each regular cycle, PER TENANT:
+  1. POST /api/Trip/search (header corporateid: <tenant>, page=1,
+     pageSize=PAGE_SIZE, sorted modifiedon DESC) -> the PAGE_SIZE most
+     recently modified records.
   2. Keep only records whose `createdon` is within the last RECENT_MONTHS
-     months — re-checked client-side (API date filter is off, see
-     above).
+     months — re-checked client-side.
   3. For each record, look it up by `tripnumber` in that tenant's collection
      and compare `createdon` + `modifiedon`:
        - tripnumber not stored yet        -> new: embed + insert.
@@ -50,7 +52,7 @@ Each cycle, PER TENANT (in parallel):
   4. Embeddings for the whole cycle's records are computed CONCURRENTLY
      (a second, inner ThreadPoolExecutor) since Bedrock's Titan endpoint only
      takes one text per call — see `_embed_texts`. So a full cycle has two
-     levels of parallelism: one thread per tenant, and within each tenant's
+     levels of parallelism: MAX_PARALLEL_TENANTS tenants at once, and within each tenant's
      thread, one thread per record being embedded.
 
 Safety / operational notes (read before leaving this running unattended):
@@ -88,81 +90,144 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from app.embedding_client import get_embeddings
+from app.embedding_client import embed_with_throttle_retry, get_embeddings
 from app.mongo_client import _to_python_types, get_mongo_collection
+from app.sync import catch_up, initial_load
+from app.sync.tenant_source import resolve_corporate_ids, run_tenant_queue
 
 logger = logging.getLogger("app.sync.trip_live_api")
+_THIS = sys.modules[__name__]
+DOMAIN = "trip"
 
 # ===================== CONFIG — edit these =====================
 # Base URL comes from AFM_API_BASE_URL in .env (loaded by the app.* imports above).
 API_BASE = os.getenv("AFM_API_BASE_URL")
-LISTTRIP_PATH = "/api/Trip/gettriplist"
-API_VERSION = "1.0"
-# Only these tenants are synced — sent as the `corporateid` header.
-CORPORATE_IDS: List[str] = ["AFMDEMOAI", "AFN01709", "AFN01800", "AFN01807", "AFN01808", "AFN01809", "AFN01812", "AFN01813", "AFN01817", "AFN01818", "AFN01823"]
-# CORPORATE_IDS: List[str] = ["AFMQA", "AFMDEMO", "AFN01800"]
+SEARCH_TRIP_PATH = "/api/Trip/search"
+# Tenants to sync, each sent as the `corporateid` header.
+# Empty = every company database on the Mongo server, re-read each cycle. A
+# new corporate_id in an AI API payload (/api/v1/orders/ask) creates its
+# database automatically - no code change needed.
+# Put IDs here only to test a few tenants by hand, e.g. ["AFMQA", "AFMDEMO"].
+CORPORATE_IDS: List[str] = []
+# Tenants go on a queue; this many are synced at the same time.
+MAX_PARALLEL_TENANTS = 10
 EXTRA_HEADERS: Dict[str, str] = {}
 
-# Body wrapper key is lowercase "filter" for this endpoint (confirmed from a
-# working browser request) — every field below must be present since this
-# DTO appears to reject missing fields the same way the order one does.
-# pageno/pagesize/totalcount are overwritten per page automatically.
-BASE_FILTER: Dict[str, Any] = {
-    "isdatefilterapplicable": False,
-    "datetype": None,
-    "fromdate": None,
-    "todate": None,
-    "isquickfilter": True,
-    "bycalendardatetype": None,
-    "byaccounting": None,
-    "byshipmenttype": None,
-    "bycalendar": None,
-    "createdby": None,
-    "ordernumber": None,
-    "tripnumber": None,
-    "customerordernumber": None,
-    "bolpodnumber": None,
-    "containernumber": None,
-    "pickuplocationcode": None,
-    "pickupcity": None,
-    "pickupstate": None,
-    "pickupcountry": None,
-    "pickupreferencenos": None,
-    "deliverylocationcode": None,
-    "deliverycity": None,
-    "deliverystate": None,
-    "deliverycountry": None,
-    "deliveryreferencenos": None,
-    "tripstatus": None,
-    "settlementstatus": None,
-    "triptype": None,
-    "trucknumber": None,
-    "trailernumber": None,
-    "firstdriver": None,
-    "seconddriver": None,
-    "customername": None,
-    "carriername": None,
-    "companyname": None,
-    "tripshipmenttype": None,
-    "status": "A",
-    "searchvalue": "",
-    "sortcolumn": "ModifiedOn",
-    "sortorder": "DESC",
-    "usercode": "",
-    "pickupregionid": None,
-    "deliveryregionid": None,
-    "vinnumber": None,
-    "salesmancode": None,
-    "equipmenttype": None,
-    "companycode": "",
+# POST /api/Trip/search body (same as the AFM web UI sends). page, pageSize,
+# fromDate and toDate are filled in per request (_build_search_body).
+SEARCH_BODY: Dict[str, Any] = {
+    "searchValue": None,
+    "tripNumber": None,
+    "orderNumber": None,
+    "customerOrderNumber": None,
+    "truckNumber": None,
+    "trailerNumber": None,
+    "pickupLocation": None,
+    "deliveryLocation": None,
+    "city": None,
+    "state": None,
+    "locationSide": None,
+    "pickupRefNum": None,
+    "driverName": None,
+    "companyCode": None,
+    "tripStatus": None,
+    "tripStatuses": None,
+    "tripTypeId": None,
+    "tripTypeMain": None,
+    "settlementStatus": None,
+    "accounting": None,
+    "shipmentType": None,
+    "customerName": None,
+    "carrierName": None,
+    "salesmanName": None,
+    "equipmentType": None,
+    "equipmentTypes": None,
+    "fromDate": None,
+    "toDate": None,
+    "deliveryCountry": None,
+    "bolPodNumber": None,
+    "driver2Name": None,
+    "emanifestStatus": None,
+    "pickupArrival": None,
+    "pickupDeparture": None,
+    "deliveryArrival": None,
+    "deliveryDeparture": None,
+    "islatedelivery": None,
+    "delayDurationOpt": None,
+    "delayDurationMin": None,
+    "delayDurationMax": None,
+    "filters": None,
+    "isArchived": None,
+    "trip": None,
+    "status": None,
+    "order": None,
+    "custOrder": None,
+    "company": None,
+    "customer": None,
+    "commodity": None,
+    "truck": None,
+    "trailer": None,
+    "drivers": None,
+    "modified": None,
+    "pLoc": None,
+    "pDate": None,
+    "pAppt": None,
+    "dLoc": None,
+    "dDate": None,
+    "dAppt": None,
+    "pCountry": None,
+    "pState": None,
+    "pCity": None,
+    "dCountry": None,
+    "dState": None,
+    "dCity": None,
+    "equipment": None,
+    "weight": None,
+    "packages": None,
+    "distance": None,
+    "temp": None,
+    "bolpod": None,
+    "acct": None,
+    "carrier": None,
+    "odometer": None,
+    "container": None,
+    "seal": None,
+    "bolpodNo": None,
+    "instruct": None,
+    "eManifest": None,
+    "offered": None,
+    "addDeduct": None,
+    "taxes": None,
+    "totalOffered": None,
+    "dateType": "",
+    "dateCriteria": "",
+    "dateFilter": "",
+    "userType": "",
+    "userName": "",
+    "pickupCountry": "",
+    "page": 1,
+    "pageSize": 15,
+    "sortColumn": "modifiedon",
+    "sortOrder": "DESC",
+    "userCode": None,
+    "forceRefresh": False,
+    "forceRefreshFacets": False,
 }
+
+# Regular cycle: only the latest PAGE_SIZE records (sorted modifiedon DESC).
 PAGE_SIZE = 15
-MAX_PAGES = 1             # only the latest page each cycle (PAGE_SIZE records)
+MAX_PAGES = 1
 REQUEST_TIMEOUT = 60      # seconds — must stay well under SLEEP_SECONDS
 
-# See module docstring — off until a confirmed trip datetype code is known.
-USE_API_DATE_FILTER = False
-API_DATE_TYPE = "CD"
+# Initial load (first sync of a tenant) — see app/sync/initial_load.py.
+INITIAL_LOAD_PAGE_SIZE = 200
+INITIAL_LOAD_MAX_PAGES = 100          # safety cap: 100 x 200 = 20,000 records per tenant
+INITIAL_LOAD_REQUEST_TIMEOUT = 120    # seconds — larger pages are slower than 15-record ones
+INITIAL_LOAD_STATE_DOC_ID = "trip_live_api_initial_load"
+
+# fromDate/toDate (last RECENT_MONTHS months) are sent like the web UI does;
+# the API ignores them while dateType is "" (see module docstring).
+USE_API_DATE_FILTER = True
 
 # Mongo database each tenant's records are stored in — no overrides, so
 # every corporate_id uses the database of the same name.
@@ -173,8 +238,6 @@ NAMESPACE = "avaal_trips"
 METADATA_TYPE = "avaal_trip"
 DUPLICATE_FIELD = "tripnumber"
 ID_FIELD = "tripid"
-# Keys in the source payload that may hold the list of trip records.
-DETAIL_KEYS = ("detailstrips", "details", "Details")
 
 WITH_EMBEDDINGS = True
 
@@ -184,8 +247,10 @@ FILTER_RECENT_ONLY = True
 DATE_FIELD = "createdon"
 RECENT_MONTHS = 3
 
-INSERT_BATCH_SIZE = 200
+# Save to Mongo after every embedded chunk, so a failure later in the run does
+# not lose what is already embedded (next run skips those records).
 EMBED_BATCH_SIZE = 25
+INSERT_BATCH_SIZE = EMBED_BATCH_SIZE
 
 # Titan embedding guard rails.
 MAX_EMBED_TOKENS = 8192
@@ -235,110 +300,110 @@ def _db_name(corporate_id: str) -> str:
 
 
 def _api_url() -> str:
-    return f"{API_BASE.rstrip('/')}{LISTTRIP_PATH}"
+    return f"{API_BASE.rstrip('/')}{SEARCH_TRIP_PATH}"
 
 
-def _parse_details_payload(payload: Any) -> List[Dict[str, Any]]:
-    """Pull the list of trip dicts out of one gettriplist response."""
-    details = None
-    if isinstance(payload, dict):
-        for key in DETAIL_KEYS:
-            if key in payload:
-                details = payload[key]
-                break
-    else:
-        details = payload
-
-    if details is None:
-        return []
-    if isinstance(details, str):
-        details = details.strip()
-        if not details:
-            return []
-        details = json.loads(details)
-    if isinstance(details, dict):
-        details = [details]
-    if not isinstance(details, list):
-        return []
-    return [r for r in details if isinstance(r, dict)]
-
-
-def _extract_total_count(payload: Any) -> Any:
+def _parse_search_payload(payload: Any) -> List[Dict[str, Any]]:
+    """Pull the list of trip dicts out of one /api/Trip/search response."""
     if not isinstance(payload, dict):
-        return None
-    for key in ("total_count", "totalcount", "TotalCount", "Total_Count"):
-        if key in payload:
-            return payload[key]
-    return None
+        return []
+    if payload.get("success") is False:
+        raise RuntimeError(f"Trip search failed: {payload.get('errorMessage')}")
+    results = payload.get("results")
+    if isinstance(results, str):
+        results = json.loads(results) if results.strip() else []
+    if isinstance(results, dict):
+        results = [results]
+    if not isinstance(results, list):
+        return []
+    return [r for r in results if isinstance(r, dict)]
 
 
-def _build_filter(pageno: int, from_date: str | None, to_date: str | None) -> Dict[str, Any]:
-    flt = {
-        **BASE_FILTER,
-        "pageno": pageno,
-        "pagesize": PAGE_SIZE,
-        "totalcount": PAGE_SIZE,
-    }
+def _build_search_body(
+    page: int, page_size: int, from_date: str | None, to_date: str | None
+) -> Dict[str, Any]:
+    body = {**SEARCH_BODY, "page": page, "pageSize": page_size}
     if USE_API_DATE_FILTER and from_date and to_date:
-        flt["isdatefilterapplicable"] = True
-        flt["datetype"] = API_DATE_TYPE
-        flt["fromdate"] = from_date
-        flt["todate"] = to_date
-    return flt
+        body["fromDate"] = from_date
+        body["toDate"] = to_date
+    return body
 
 
 def fetch_latest_trips(
-    corporate_id: str, from_date: str | None = None, to_date: str | None = None
+    corporate_id: str,
+    from_date: str | None = None,
+    to_date: str | None = None,
+    *,
+    page_size: int = PAGE_SIZE,
+    max_pages: int = MAX_PAGES,
+    timeout: int = REQUEST_TIMEOUT,
+    stop_at: datetime.datetime | None = None,
 ) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Fetch up to MAX_PAGES pages (PAGE_SIZE records each) from gettriplist
-    for one tenant. Takes corporate_id as a parameter (not a module global)
-    so this is safe to call concurrently from multiple tenant threads at
-    once."""
+    """Fetch up to max_pages pages (page_size records each) from
+    /api/Trip/search for one tenant. Takes corporate_id as a parameter (not a
+    module global) so this is safe to call concurrently from tenant threads.
+    stop_at: stop after the page that holds a record changed before this time
+    (catch-up watermark). stats["complete"] is False only when max_pages ran
+    out before the data ended or the watermark was reached."""
     session = requests.Session()
     headers = {
-        "Content-Type": "application/json; ver=1.0",
+        "Content-Type": "application/json",
         "Accept": "application/json",
         "corporateid": corporate_id,
         **EXTRA_HEADERS,
     }
-    params = {"api-version": API_VERSION}
     url = _api_url()
 
     all_records: List[Dict[str, Any]] = []
     reported_total = None
+    total_pages = None
     pages = 0
+    complete = False
+    reached_watermark = False
 
-    for pageno in range(1, MAX_PAGES + 1):
-        body = {"filter": _build_filter(pageno, from_date, to_date)}
-        resp = session.post(
-            url, params=params, headers=headers, json=body, timeout=REQUEST_TIMEOUT
-        )
+    for page in range(1, max_pages + 1):
+        body = _build_search_body(page, page_size, from_date, to_date)
+        resp = session.post(url, headers=headers, json=body, timeout=timeout)
         resp.raise_for_status()
         data = resp.json()
-        # Unlike order's listorder (bare object), gettriplist wraps its
-        # single result object in a 1-element JSON array: [{...}]. Unwrap it
-        # so the rest of the pipeline can treat `data` as a plain dict.
-        if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
-            data = data[0]
 
-        if reported_total is None:
-            reported_total = _extract_total_count(data)
+        if reported_total is None and isinstance(data, dict):
+            reported_total = data.get("totalCount")
+            total_pages = data.get("totalPages")
 
-        page_records = _parse_details_payload(data)
-        pages = pageno
+        page_records = _parse_search_payload(data)
+        pages = page
         if not page_records:
+            complete = True
             break
         all_records.extend(page_records)
 
-        if reported_total and len(all_records) >= int(reported_total):
+        if stop_at is not None and catch_up.page_reaches(page_records, stop_at, _parse_datetime):
+            complete = reached_watermark = True
             break
-        if len(page_records) < PAGE_SIZE:
+        if reported_total and len(all_records) >= int(reported_total):
+            complete = True
+            break
+        if total_pages and page >= int(total_pages):
+            complete = True
+            break
+        if len(page_records) < page_size:
+            complete = True
             break
 
+    if not complete and max_pages > 1:
+        logger.warning(
+            "[%s] fetched %d of %s trips (max_pages=%d cap reached)",
+            corporate_id, len(all_records), reported_total, max_pages,
+        )
+
     stats = {
+        "page_size": page_size,
         "pages_fetched": pages,
         "reported_total_count": reported_total,
         "records_received": len(all_records),
+        "complete": complete,
+        "reached_watermark": reached_watermark,
     }
     return all_records, stats
 
@@ -409,7 +474,8 @@ def _embed_one_with_retry(embeddings, text: str) -> List[float]:
     attempt = text
     for _ in range(8):
         try:
-            return embeddings.embed_query(attempt)
+            # process-wide cap on parallel calls + wait/retry when throttled
+            return embed_with_throttle_retry(embeddings, attempt)
         except Exception as exc:  # noqa: BLE001
             if not _is_token_limit_error(exc):
                 raise
@@ -511,12 +577,20 @@ def load_existing_by_id(collection, ids: List[str]) -> Dict[str, Dict[str, Any]]
     return existing
 
 
-def run_one_cycle(corporate_id: str) -> Dict[str, Any]:
-    """Fetch the latest PAGE_SIZE trips for ONE tenant and sync them into
-    that tenant's own Mongo database. Raises on unrecoverable errors
-    (network, Mongo) — the caller decides how to handle a failed cycle.
-    Takes corporate_id as a parameter (not a module global) so this is safe
-    to call concurrently from multiple tenant threads at once."""
+def run_one_cycle(
+    corporate_id: str,
+    *,
+    page_size: int = PAGE_SIZE,
+    max_pages: int = MAX_PAGES,
+    timeout: int = REQUEST_TIMEOUT,
+    initial: bool = False,
+) -> Dict[str, Any]:
+    """Fetch the latest trips (max_pages x page_size) for ONE tenant and sync
+    them into that tenant's own Mongo database. Regular cycles use the
+    defaults (15 records) plus catch-up after downtime (see catch_up.py); the
+    initial load passes INITIAL_LOAD_* values and initial=True.
+    Raises on unrecoverable errors (network, Mongo) — the caller decides how
+    to handle a failed cycle."""
     database = _db_name(corporate_id)
     source_document = f"api:{_api_url()}?corporateid={corporate_id}"
 
@@ -535,7 +609,10 @@ def run_one_cycle(corporate_id: str) -> Dict[str, Any]:
         to_date = (now + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 
     t0 = time.perf_counter()
-    records, fetch_stats = fetch_latest_trips(corporate_id, from_date, to_date)
+    records, fetch_stats, plan = catch_up.fetch(
+        _THIS, fetch_latest_trips, corporate_id, from_date, to_date,
+        page_size=page_size, max_pages=max_pages, timeout=timeout, initial=initial,
+    )
     t_fetch = time.perf_counter() - t0
 
     if not records:
@@ -543,8 +620,9 @@ def run_one_cycle(corporate_id: str) -> Dict[str, Any]:
             "ok": True,
             "corporate_id": corporate_id,
             "database": database,
-            "note": "gettriplist returned no records this cycle",
+            "note": "trip search returned no records this cycle",
             **fetch_stats,
+            "catch_up": catch_up.finish(_THIS, corporate_id, records, plan),
             "timing_seconds": {"fetch": round(t_fetch, 2), "total": round(t_fetch, 2)},
         }
 
@@ -640,6 +718,8 @@ def run_one_cycle(corporate_id: str) -> Dict[str, Any]:
     stored = collection.count_documents(
         {"namespace": NAMESPACE, "metadata.type": METADATA_TYPE}
     )
+    # Everything fetched is stored -> the watermark may move forward now.
+    catch_up_status = catch_up.finish(_THIS, corporate_id, records, plan)
 
     total = time.perf_counter() - t0
     return {
@@ -649,6 +729,7 @@ def run_one_cycle(corporate_id: str) -> Dict[str, Any]:
         "collection": COLLECTION_NAME,
         "with_embeddings": WITH_EMBEDDINGS,
         **fetch_stats,
+        "catch_up": catch_up_status,
         "documents_skipped_old": skipped_old,
         "documents_skipped_no_tripid": skipped_no_id,
         "documents_unchanged_skipped": unchanged_count,
@@ -731,11 +812,27 @@ def maybe_run_daily_cleanup(corporate_id: str) -> Dict[str, Any] | None:
     return result
 
 
+def _run_initial_load(corporate_id: str, cycle_no: int) -> None:
+    """Initial load for ONE tenant (INITIAL_LOAD_PAGE_SIZE per page). Never raises."""
+    try:
+        logger.info("[%s] trip initial load started (pageSize=%s)",
+                    corporate_id, INITIAL_LOAD_PAGE_SIZE)
+        status = initial_load.run(_THIS, corporate_id)
+        logger.info("[%s] cycle %s trip initial load done: %s", corporate_id, cycle_no, status)
+    except Exception:  # noqa: BLE001 — one bad tenant must not kill the daemon
+        logger.exception("[%s] cycle %s trip initial load failed; will retry next cycle",
+                         corporate_id, cycle_no)
+
+
 def _process_one_tenant(corporate_id: str, cycle_no: int) -> None:
     """Runs in its own thread — one tenant's sync + daily-cleanup check.
     Every exception is caught and logged here (never re-raised) so one
     tenant's failure can never affect the other tenants running concurrently
     in this same cycle, nor kill the daemon."""
+    if initial_load.has_failed(_THIS, corporate_id):
+        # Earlier initial load failed: retry it instead of the 15-record sync.
+        _run_initial_load(corporate_id, cycle_no)
+        return
     try:
         status = run_one_cycle(corporate_id)
         logger.info("[%s] cycle %s: %s", corporate_id, cycle_no, status)
@@ -758,15 +855,18 @@ def _process_one_tenant(corporate_id: str, cycle_no: int) -> None:
 
 def main() -> int:
     _setup_logging()
-    corporate_ids = list(CORPORATE_IDS)
+    corporate_ids: List[str] = []
 
     logger.info(
-        "Starting live trip sync: corporateids=%s every %ss (%s records/cycle "
-        "per tenant, tenants in parallel), purge of records older than "
-        "%s month(s) every %sh",
-        corporate_ids,
+        "Starting live trip sync (%s): tenants=%s every %ss (%s records/cycle "
+        "per tenant, initial load %s/page, queue with %s parallel workers), "
+        "purge of records older than %s month(s) every %sh",
+        SEARCH_TRIP_PATH,
+        CORPORATE_IDS or "every company database on the Mongo server",
         SLEEP_SECONDS,
         PAGE_SIZE,
+        INITIAL_LOAD_PAGE_SIZE,
+        MAX_PARALLEL_TENANTS,
         RECENT_MONTHS,
         CLEANUP_INTERVAL_HOURS,
     )
@@ -777,15 +877,23 @@ def main() -> int:
             cycle_no += 1
             cycle_start = time.perf_counter()
 
-            # One thread per tenant; the `with` block waits for ALL of them,
-            # so the next cycle never starts while a tenant is still running.
-            with ThreadPoolExecutor(max_workers=len(corporate_ids)) as pool:
-                futures = [
-                    pool.submit(_process_one_tenant, corp_id, cycle_no)
-                    for corp_id in corporate_ids
-                ]
-                for future in as_completed(futures):
-                    future.result()
+            # Re-read the tenant list every cycle so newly provisioned
+            # companies are picked up without a restart.
+            corporate_ids = resolve_corporate_ids(CORPORATE_IDS, corporate_ids, logger)
+
+            # New tenants get their initial load first; regular sync paused.
+            first_loads = initial_load.pending_first_loads(_THIS, corporate_ids, logger)
+            if first_loads:
+                logger.info(
+                    "cycle %s: INITIAL LOAD for %d tenant(s) (pageSize=%s); "
+                    "regular sync paused until it finishes",
+                    cycle_no, len(first_loads), INITIAL_LOAD_PAGE_SIZE,
+                )
+                run_tenant_queue(first_loads, _run_initial_load, cycle_no, MAX_PARALLEL_TENANTS)
+            else:
+                # Every tenant goes on one queue drained by MAX_PARALLEL_TENANTS
+                # workers; returns only when ALL are done, so cycles never overlap.
+                run_tenant_queue(corporate_ids, _process_one_tenant, cycle_no, MAX_PARALLEL_TENANTS)
 
             elapsed = time.perf_counter() - cycle_start
             logger.info(

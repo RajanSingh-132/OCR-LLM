@@ -331,7 +331,7 @@ def _answer_order_question_gen(
         return
 
     try:
-        tenant = get_tenant_config(corporate_id)
+        tenant = get_tenant_config(corporate_id, domain=domain)
     except InvalidCorporateIdError as exc:
         yield {"type": "final", "response": _response(
             tenant=None,

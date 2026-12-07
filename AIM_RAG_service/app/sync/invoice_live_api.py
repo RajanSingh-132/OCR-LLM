@@ -5,44 +5,40 @@ keeps MongoDB in sync with the latest PAGE_SIZE invoice records.
   python -m app.sync.invoice_live_api
   (or)  python app/sync/invoice_live_api.py
 
-Runs forever until Ctrl+C. Tenants: CORPORATE_IDS (AFMQA, AFN01800), each
-sent as the `corporateid` header and synced in parallel (one thread per
-tenant). AFMQA's records are stored in the Mongo database "AFMQA"
-(DB_NAME_OVERRIDES); any other tenant goes to the database named after its
-corporate_id. The Postgres tenant list (app/tenants/tenant_provisioning.py)
-is no longer used.
+Runs forever until Ctrl+C. Tenants: every company database on the Mongo
+server, re-read each cycle; a new corporate_id in an AI API payload creates
+its database (app/tenants/provisioning.py; a non-empty CORPORATE_IDS overrides
+this for manual testing). Each is sent as the `corporateid` header; all
+tenants go on one queue drained by MAX_PARALLEL_TENANTS worker threads
+(app/sync/tenant_source.py). Each tenant's records go to the Mongo database
+named after its corporate_id.
 Same design as app/sync/order_live_api.py — see that file's docstring for
 the full rationale (crash-safety, 30s cadence, daily purge, parallel
 embedding).
 
-API contract (confirmed against a live browser request AND a raw response
-dump, NOT guessed):
-  POST https://beta.afmsuite.ai/api/Invoice/getinvoicelistdata
+Normally run through app/sync/live_sync.py, which syncs each tenant
+order -> trip -> invoice in that order; this file's own main() syncs invoices only.
+
+API contract (confirmed against a live browser request, NOT guessed):
+  POST https://beta.afmsuite.ai/api/Invoice/search
   header: corporateid: <tenant>
-  body:   {"filter": {...}}   <- lowercase "filter", same as trip's API.
-  response: a BARE JSON ARRAY of invoice records directly — e.g.
-          [{...}, {...}, ...] — NOT wrapped in a "details"/"detailstrips"
-          key like order/trip. Each record carries its own `totalcount`
-          field (a per-row SQL COUNT(*) OVER() value, not very reliable —
-          it did not match the actual row count in testing, so it's only
-          used for logging/stats, never to decide when to stop paginating).
+  body:   SEARCH_BODY (same as the AFM web UI sends)
+  response: {success, errorMessage, totalCount, page, pageSize, totalPages,
+             results: [ ...invoice records... ]}
+  Record fields are lowercase (invoiceid, invoicenumber, createdon,
+  modifiedon); `_first_present()` also accepts the PascalCase spellings the
+  old getinvoicelistdata API used, so documents stored earlier still match.
+  fromDate/toDate are applied by this endpoint even with dateType "".
 
-Field casing is inconsistent in this API's records (e.g. "InvoiceID" /
-"InvoiceNumber" are PascalCase, "createdon" / "companycode" are lowercase) —
-`_first_present()` tries several casings for the id/duplicate fields, same
-approach as scripts/ingest/invoice_ingest.py.
+Initial load: the first time a tenant is seen (no initial-load flag in its
+sync_state collection), its invoices are pulled in pages of
+INITIAL_LOAD_PAGE_SIZE (200) instead of PAGE_SIZE (15); see
+app/sync/initial_load.py. After that, the regular flow below is used.
 
-USE_API_DATE_FILTER is OFF by default: the working curl had
-IsDateFilterApplied=false and there's no separate "datetype" field on this
-endpoint (unlike order/trip) to say which date FromDate/Todate applies to,
-so we don't guess. PAGE_SIZE is tiny (15) and the client-side
-`is_recent_record` check still filters out anything older than
-RECENT_MONTHS, so correctness doesn't depend on the API-side filter.
-
-Each cycle, PER TENANT (in parallel):
-  1. POST getinvoicelistdata (header corporateid: <tenant>, body
-     {"filter": {...}}, PageNo/pageno=1, PageSize/pagesize=PAGE_SIZE) -> the
-     PAGE_SIZE most recent records.
+Each regular cycle, PER TENANT:
+  1. POST /api/Invoice/search (header corporateid: <tenant>, page=1,
+     pageSize=PAGE_SIZE, sorted modifiedon DESC, last RECENT_MONTHS months)
+     -> the PAGE_SIZE most recently modified records.
   2. Keep only records whose date field (DATE_FIELDS, first present wins) is
      within the last RECENT_MONTHS months — checked client-side.
   3. For each record, look it up by InvoiceNumber (DUPLICATE_FIELDS, first
@@ -57,7 +53,7 @@ Each cycle, PER TENANT (in parallel):
   4. Embeddings for the whole cycle's records are computed CONCURRENTLY
      (a second, inner ThreadPoolExecutor) since Bedrock's Titan endpoint only
      takes one text per call — see `_embed_texts`. So a full cycle has two
-     levels of parallelism: one thread per tenant, and within each tenant's
+     levels of parallelism: MAX_PARALLEL_TENANTS tenants at once, and within each tenant's
      thread, one thread per record being embedded.
 
 Safety / operational notes (read before leaving this running unattended):
@@ -95,63 +91,84 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from app.embedding_client import get_embeddings
+from app.embedding_client import embed_with_throttle_retry, get_embeddings
 from app.mongo_client import _to_python_types, get_mongo_collection
+from app.sync import catch_up, initial_load
+from app.sync.tenant_source import resolve_corporate_ids, run_tenant_queue
 
 logger = logging.getLogger("app.sync.invoice_live_api")
+_THIS = sys.modules[__name__]
+DOMAIN = "invoice"
 
 # ===================== CONFIG — edit these =====================
 # Base URL comes from AFM_API_BASE_URL in .env (loaded by the app.* imports above).
 API_BASE = os.getenv("AFM_API_BASE_URL")
-LISTINVOICE_PATH = "/api/Invoice/getinvoicelistdata"
-API_VERSION = "1.0"
-# Only these tenants are synced — sent as the `corporateid` header.
-CORPORATE_IDS: List[str] = ["AFMDEMOAI", "AFN01709", "AFN01800", "AFN01807", "AFN01808", "AFN01809", "AFN01812", "AFN01813", "AFN01817", "AFN01818", "AFN01823"]
-# CORPORATE_IDS: List[str] = ["AFMQA", "AFMDEMO", "AFN01800"]
+SEARCH_INVOICE_PATH = "/api/Invoice/search"
+# Tenants to sync, each sent as the `corporateid` header.
+# Empty = every company database on the Mongo server, re-read each cycle. A
+# new corporate_id in an AI API payload (/api/v1/orders/ask) creates its
+# database automatically - no code change needed.
+# Put IDs here only to test a few tenants by hand, e.g. ["AFMQA", "AFMDEMO"].
+CORPORATE_IDS: List[str] = []
+# Tenants go on a queue; this many are synced at the same time.
+MAX_PARALLEL_TENANTS = 10
 EXTRA_HEADERS: Dict[str, str] = {}
 
-BASE_FILTER: Dict[str, Any] = {
-    "IsFilterApplied": True,
-    "ByDate": "",
-    "ByInvoiceStatus": "",
-    "ByCurrency": "",
-    "ByAmount": "",
-    "ByCustomer": "",
-    "ByInvoiceDate": "",
-    "InvoiceId": "",
-    "OrderNumber": "",
-    "InvoiceNumber": "",
-    "CustomerOrderNumber": "",
-    "CustomerCode": "",
-    "FactoringCompanyCode": "",
-    "AmountRange": "",
-    "ChkInvoiceStatus": "",
-    "IsDateFilterApplied": False,
-    "FromDate": "",
-    "Todate": "",
-    "CompanyCode": "",
-    "SearchValue": "",
-    "searchvalue": "",
-    "SortColumn": "ModifiedOn",
-    "SortOrder": "desc",
-    "BatchPrint": False,
-    "TripNumber": "",
-    "VinNumber": "",
-    "TruckNumber": "",
-    "TrailerNumber": "",
-    "DriverName": "",
-    "CarrierName": "",
-    "IsExcept": 0,
-    "EmailSent": "",
-    "PickupRefNum": "",
+# POST /api/Invoice/search body (same as the AFM web UI sends). page, pageSize,
+# fromDate and toDate are filled in per request (_build_search_body).
+SEARCH_BODY: Dict[str, Any] = {
+    "searchValue": None,
+    "invoiceNumber": None,
+    "orderNumber": None,
+    "customerOrderNumber": None,
+    "customerCode": None,
+    "factoringCompanyCode": None,
+    "currencyCode": None,
+    "invoiceStatus": None,
+    "emailStatus": None,
+    "accounting": None,
+    "shipmentType": None,
+    "paymentMethod": None,
+    "depositToAccount": None,
+    "driverName": None,
+    "carrierName": None,
+    "vendorCode": None,
+    "dateType": "",
+    "dateCriteria": "",
+    "dateFilter": "",
+    "amountMin": None,
+    "amountMax": None,
+    "companyCode": None,
+    "tripNumber": None,
+    "vinNumber": None,
+    "truckCode": None,
+    "trailerCode": None,
+    "driverCode": None,
+    "carrierCode": None,
+    "pickupRefNum": None,
+    "fromDate": None,
+    "toDate": None,
+    "page": 1,
+    "pageSize": 15,
+    "sortColumn": "modifiedon",
+    "sortOrder": "DESC",
+    "forceRefresh": True,
+    "forceRefreshFacets": True,
 }
+
+# Regular cycle: only the latest PAGE_SIZE records (sorted modifiedon DESC).
 PAGE_SIZE = 15
-MAX_PAGES = 1             # only the latest page each cycle (PAGE_SIZE records)
+MAX_PAGES = 1
 REQUEST_TIMEOUT = 60      # seconds — must stay well under SLEEP_SECONDS
 
-# See module docstring — off until a confirmed invoice date-filter target
-# field is known.
-USE_API_DATE_FILTER = False
+# Initial load (first sync of a tenant) — see app/sync/initial_load.py.
+INITIAL_LOAD_PAGE_SIZE = 200
+INITIAL_LOAD_MAX_PAGES = 100          # safety cap: 100 x 200 = 20,000 records per tenant
+INITIAL_LOAD_REQUEST_TIMEOUT = 120    # seconds — larger pages are slower than 15-record ones
+INITIAL_LOAD_STATE_DOC_ID = "invoice_live_api_initial_load"
+
+# Send fromDate/toDate (last RECENT_MONTHS months); this endpoint applies them.
+USE_API_DATE_FILTER = True
 
 # Mongo database each tenant's records are stored in — no overrides, so
 # every corporate_id uses the database of the same name.
@@ -163,9 +180,6 @@ METADATA_TYPE = "avaal_invoice"
 # Source field casing is inconsistent — try each in order, first present wins.
 DUPLICATE_FIELDS = ("InvoiceNumber", "invoicenumber")
 ID_FIELDS = ("InvoiceID", "invoiceid", "id")
-# In case the server ever wraps records in a details-style key instead of a
-# bare list (order/trip both do this — invoice currently does not).
-DETAIL_KEYS = ("details", "Details", "detailsinvoices")
 
 WITH_EMBEDDINGS = True
 
@@ -175,8 +189,10 @@ FILTER_RECENT_ONLY = True
 DATE_FIELDS = ("createdon", "CreatedOn", "InvoiceDate")
 RECENT_MONTHS = 3
 
-INSERT_BATCH_SIZE = 200
+# Save to Mongo after every embedded chunk, so a failure later in the run does
+# not lose what is already embedded (next run skips those records).
 EMBED_BATCH_SIZE = 25
+INSERT_BATCH_SIZE = EMBED_BATCH_SIZE
 
 # Titan embedding guard rails.
 MAX_EMBED_TOKENS = 8192
@@ -233,117 +249,110 @@ def _db_name(corporate_id: str) -> str:
 
 
 def _api_url() -> str:
-    return f"{API_BASE.rstrip('/')}{LISTINVOICE_PATH}"
+    return f"{API_BASE.rstrip('/')}{SEARCH_INVOICE_PATH}"
 
 
-def _parse_invoice_response(payload: Any) -> tuple[List[Dict[str, Any]], Any]:
-    """Returns (records, reported_total).
-
-    Primary shape (confirmed live): a bare JSON array of invoice dicts, each
-    carrying its own `totalcount` field. Falls back to a details-style
-    wrapper (dict, or a 1-element list wrapping a dict) in case the server
-    ever changes shape, matching how order/trip's endpoints behave.
-    """
-    data = payload
-    if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
-        if any(k in data[0] for k in DETAIL_KEYS):
-            data = data[0]
-
-    if isinstance(data, dict):
-        for key in DETAIL_KEYS:
-            if key in data:
-                details = data[key]
-                if isinstance(details, str):
-                    details = json.loads(details) if details.strip() else []
-                records = (
-                    [r for r in details if isinstance(r, dict)]
-                    if isinstance(details, list)
-                    else []
-                )
-                total = data.get("total_count") or data.get("totalcount")
-                return records, total
-        return [], None
-
-    if isinstance(data, list):
-        records = [r for r in data if isinstance(r, dict)]
-        total = None
-        if records:
-            total = (
-                records[0].get("totalcount")
-                or records[0].get("TotalCount")
-                or records[0].get("total_count")
-            )
-        return records, total
-
-    return [], None
+def _parse_search_payload(payload: Any) -> List[Dict[str, Any]]:
+    """Pull the list of invoice dicts out of one /api/Invoice/search response."""
+    if not isinstance(payload, dict):
+        return []
+    if payload.get("success") is False:
+        raise RuntimeError(f"Invoice search failed: {payload.get('errorMessage')}")
+    results = payload.get("results")
+    if isinstance(results, str):
+        results = json.loads(results) if results.strip() else []
+    if isinstance(results, dict):
+        results = [results]
+    if not isinstance(results, list):
+        return []
+    return [r for r in results if isinstance(r, dict)]
 
 
-def _build_filter(pageno: int, from_date: str | None, to_date: str | None) -> Dict[str, Any]:
-    flt = {
-        **BASE_FILTER,
-        "PageNo": pageno,
-        "pageno": pageno,
-        "PageSize": PAGE_SIZE,
-        "pagesize": PAGE_SIZE,
-        "TotalCount": PAGE_SIZE,
-        "totalcount": PAGE_SIZE,
-    }
+def _build_search_body(
+    page: int, page_size: int, from_date: str | None, to_date: str | None
+) -> Dict[str, Any]:
+    body = {**SEARCH_BODY, "page": page, "pageSize": page_size}
     if USE_API_DATE_FILTER and from_date and to_date:
-        flt["IsDateFilterApplied"] = True
-        flt["FromDate"] = from_date
-        flt["Todate"] = to_date
-    return flt
+        body["fromDate"] = from_date
+        body["toDate"] = to_date
+    return body
 
 
 def fetch_latest_invoices(
-    corporate_id: str, from_date: str | None = None, to_date: str | None = None
+    corporate_id: str,
+    from_date: str | None = None,
+    to_date: str | None = None,
+    *,
+    page_size: int = PAGE_SIZE,
+    max_pages: int = MAX_PAGES,
+    timeout: int = REQUEST_TIMEOUT,
+    stop_at: datetime.datetime | None = None,
 ) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Fetch up to MAX_PAGES pages (PAGE_SIZE records each) from
-    getinvoicelistdata for one tenant. Takes corporate_id as a parameter
-    (not a module global) so this is safe to call concurrently from
-    multiple tenant threads at once."""
+    """Fetch up to max_pages pages (page_size records each) from
+    /api/Invoice/search for one tenant. Takes corporate_id as a parameter
+    (not a module global) so this is safe to call concurrently from tenant
+    threads. stop_at: stop after the page that holds a record changed before
+    this time (catch-up watermark). stats["complete"] is False only when
+    max_pages ran out before the data ended or the watermark was reached."""
     session = requests.Session()
     headers = {
-        "Content-Type": "application/json; ver=1.0",
+        "Content-Type": "application/json",
         "Accept": "application/json",
         "corporateid": corporate_id,
         **EXTRA_HEADERS,
     }
-    params = {"api-version": API_VERSION}
     url = _api_url()
 
     all_records: List[Dict[str, Any]] = []
     reported_total = None
+    total_pages = None
     pages = 0
+    complete = False
+    reached_watermark = False
 
-    for pageno in range(1, MAX_PAGES + 1):
-        body = {"filter": _build_filter(pageno, from_date, to_date)}
-        resp = session.post(
-            url, params=params, headers=headers, json=body, timeout=REQUEST_TIMEOUT
-        )
+    for page in range(1, max_pages + 1):
+        body = _build_search_body(page, page_size, from_date, to_date)
+        resp = session.post(url, headers=headers, json=body, timeout=timeout)
         resp.raise_for_status()
         data = resp.json()
 
-        page_records, page_total = _parse_invoice_response(data)
-        if reported_total is None:
-            reported_total = page_total
+        if reported_total is None and isinstance(data, dict):
+            reported_total = data.get("totalCount")
+            total_pages = data.get("totalPages")
 
-        pages = pageno
+        page_records = _parse_search_payload(data)
+        pages = page
         if not page_records:
+            complete = True
             break
         all_records.extend(page_records)
 
-        # `totalcount` on this endpoint has been unreliable in testing (it
-        # did not match the actual row count returned) — only used for
-        # logging/stats, never to decide when to stop paginating. The
-        # page-size check below is the real stop condition.
-        if len(page_records) < PAGE_SIZE:
+        if stop_at is not None and catch_up.page_reaches(page_records, stop_at, _parse_datetime):
+            complete = reached_watermark = True
+            break
+        if reported_total and len(all_records) >= int(reported_total):
+            complete = True
+            break
+        if total_pages and page >= int(total_pages):
+            complete = True
+            break
+        if len(page_records) < page_size:
+            complete = True
             break
 
+    if not complete and max_pages > 1:
+        logger.warning(
+            "[%s] fetched %d of %s invoices (max_pages=%d cap reached)",
+            corporate_id, len(all_records), reported_total, max_pages,
+        )
+
     stats = {
+        "page_size": page_size,
         "pages_fetched": pages,
         "reported_total_count": reported_total,
         "records_received": len(all_records),
+        "complete": complete,
+        "reached_watermark": reached_watermark,
     }
     return all_records, stats
 
@@ -427,7 +436,8 @@ def _embed_one_with_retry(embeddings, text: str) -> List[float]:
     attempt = text
     for _ in range(8):
         try:
-            return embeddings.embed_query(attempt)
+            # process-wide cap on parallel calls + wait/retry when throttled
+            return embed_with_throttle_retry(embeddings, attempt)
         except Exception as exc:  # noqa: BLE001
             if not _is_token_limit_error(exc):
                 raise
@@ -557,12 +567,20 @@ def load_existing_by_id(collection, ids: List[str]) -> Dict[str, Dict[str, Any]]
     return existing
 
 
-def run_one_cycle(corporate_id: str) -> Dict[str, Any]:
-    """Fetch the latest PAGE_SIZE invoices for ONE tenant and sync them into
-    that tenant's own Mongo database. Raises on unrecoverable errors
-    (network, Mongo) — the caller decides how to handle a failed cycle.
-    Takes corporate_id as a parameter (not a module global) so this is safe
-    to call concurrently from multiple tenant threads at once."""
+def run_one_cycle(
+    corporate_id: str,
+    *,
+    page_size: int = PAGE_SIZE,
+    max_pages: int = MAX_PAGES,
+    timeout: int = REQUEST_TIMEOUT,
+    initial: bool = False,
+) -> Dict[str, Any]:
+    """Fetch the latest invoices (max_pages x page_size) for ONE tenant and
+    sync them into that tenant's own Mongo database. Regular cycles use the
+    defaults (15 records) plus catch-up after downtime (see catch_up.py); the
+    initial load passes INITIAL_LOAD_* values and initial=True.
+    Raises on unrecoverable errors (network, Mongo) — the caller decides how
+    to handle a failed cycle."""
     database = _db_name(corporate_id)
     source_document = f"api:{_api_url()}?corporateid={corporate_id}"
 
@@ -581,7 +599,10 @@ def run_one_cycle(corporate_id: str) -> Dict[str, Any]:
         to_date = (now + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 
     t0 = time.perf_counter()
-    records, fetch_stats = fetch_latest_invoices(corporate_id, from_date, to_date)
+    records, fetch_stats, plan = catch_up.fetch(
+        _THIS, fetch_latest_invoices, corporate_id, from_date, to_date,
+        page_size=page_size, max_pages=max_pages, timeout=timeout, initial=initial,
+    )
     t_fetch = time.perf_counter() - t0
 
     if not records:
@@ -589,8 +610,9 @@ def run_one_cycle(corporate_id: str) -> Dict[str, Any]:
             "ok": True,
             "corporate_id": corporate_id,
             "database": database,
-            "note": "getinvoicelistdata returned no records this cycle",
+            "note": "invoice search returned no records this cycle",
             **fetch_stats,
+            "catch_up": catch_up.finish(_THIS, corporate_id, records, plan),
             "timing_seconds": {"fetch": round(t_fetch, 2), "total": round(t_fetch, 2)},
         }
 
@@ -687,6 +709,8 @@ def run_one_cycle(corporate_id: str) -> Dict[str, Any]:
     stored = collection.count_documents(
         {"namespace": NAMESPACE, "metadata.type": METADATA_TYPE}
     )
+    # Everything fetched is stored -> the watermark may move forward now.
+    catch_up_status = catch_up.finish(_THIS, corporate_id, records, plan)
 
     total = time.perf_counter() - t0
     return {
@@ -696,6 +720,7 @@ def run_one_cycle(corporate_id: str) -> Dict[str, Any]:
         "collection": COLLECTION_NAME,
         "with_embeddings": WITH_EMBEDDINGS,
         **fetch_stats,
+        "catch_up": catch_up_status,
         "documents_skipped_old": skipped_old,
         "documents_skipped_no_invoiceid": skipped_no_id,
         "documents_unchanged_skipped": unchanged_count,
@@ -786,11 +811,27 @@ def maybe_run_daily_cleanup(corporate_id: str) -> Dict[str, Any] | None:
     return result
 
 
+def _run_initial_load(corporate_id: str, cycle_no: int) -> None:
+    """Initial load for ONE tenant (INITIAL_LOAD_PAGE_SIZE per page). Never raises."""
+    try:
+        logger.info("[%s] invoice initial load started (pageSize=%s)",
+                    corporate_id, INITIAL_LOAD_PAGE_SIZE)
+        status = initial_load.run(_THIS, corporate_id)
+        logger.info("[%s] cycle %s invoice initial load done: %s", corporate_id, cycle_no, status)
+    except Exception:  # noqa: BLE001 — one bad tenant must not kill the daemon
+        logger.exception("[%s] cycle %s invoice initial load failed; will retry next cycle",
+                         corporate_id, cycle_no)
+
+
 def _process_one_tenant(corporate_id: str, cycle_no: int) -> None:
     """Runs in its own thread — one tenant's sync + daily-cleanup check.
     Every exception is caught and logged here (never re-raised) so one
     tenant's failure can never affect the other tenants running concurrently
     in this same cycle, nor kill the daemon."""
+    if initial_load.has_failed(_THIS, corporate_id):
+        # Earlier initial load failed: retry it instead of the 15-record sync.
+        _run_initial_load(corporate_id, cycle_no)
+        return
     try:
         status = run_one_cycle(corporate_id)
         logger.info("[%s] cycle %s: %s", corporate_id, cycle_no, status)
@@ -813,15 +854,18 @@ def _process_one_tenant(corporate_id: str, cycle_no: int) -> None:
 
 def main() -> int:
     _setup_logging()
-    corporate_ids = list(CORPORATE_IDS)
+    corporate_ids: List[str] = []
 
     logger.info(
-        "Starting live invoice sync: corporateids=%s every %ss (%s records/cycle "
-        "per tenant, tenants in parallel), purge of records older than "
-        "%s month(s) every %sh",
-        corporate_ids,
+        "Starting live invoice sync (%s): tenants=%s every %ss (%s records/cycle "
+        "per tenant, initial load %s/page, queue with %s parallel workers), "
+        "purge of records older than %s month(s) every %sh",
+        SEARCH_INVOICE_PATH,
+        CORPORATE_IDS or "every company database on the Mongo server",
         SLEEP_SECONDS,
         PAGE_SIZE,
+        INITIAL_LOAD_PAGE_SIZE,
+        MAX_PARALLEL_TENANTS,
         RECENT_MONTHS,
         CLEANUP_INTERVAL_HOURS,
     )
@@ -832,15 +876,23 @@ def main() -> int:
             cycle_no += 1
             cycle_start = time.perf_counter()
 
-            # One thread per tenant; the `with` block waits for ALL of them,
-            # so the next cycle never starts while a tenant is still running.
-            with ThreadPoolExecutor(max_workers=len(corporate_ids)) as pool:
-                futures = [
-                    pool.submit(_process_one_tenant, corp_id, cycle_no)
-                    for corp_id in corporate_ids
-                ]
-                for future in as_completed(futures):
-                    future.result()
+            # Re-read the tenant list every cycle so newly provisioned
+            # companies are picked up without a restart.
+            corporate_ids = resolve_corporate_ids(CORPORATE_IDS, corporate_ids, logger)
+
+            # New tenants get their initial load first; regular sync paused.
+            first_loads = initial_load.pending_first_loads(_THIS, corporate_ids, logger)
+            if first_loads:
+                logger.info(
+                    "cycle %s: INITIAL LOAD for %d tenant(s) (pageSize=%s); "
+                    "regular sync paused until it finishes",
+                    cycle_no, len(first_loads), INITIAL_LOAD_PAGE_SIZE,
+                )
+                run_tenant_queue(first_loads, _run_initial_load, cycle_no, MAX_PARALLEL_TENANTS)
+            else:
+                # Every tenant goes on one queue drained by MAX_PARALLEL_TENANTS
+                # workers; returns only when ALL are done, so cycles never overlap.
+                run_tenant_queue(corporate_ids, _process_one_tenant, cycle_no, MAX_PARALLEL_TENANTS)
 
             elapsed = time.perf_counter() - cycle_start
             logger.info(
