@@ -19,10 +19,31 @@ _llm_cache = {}
 #                     detect, query planners, analytics)
 # GROQ_VISION_MODEL — image-capable model (vision OCR of scanned pages)
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-LLM_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+LLM_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 VISION_LLM_MODEL = os.environ.get(
     "GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"
 )
+
+# Reasoning models (gpt-oss) think before answering, and those thinking tokens
+# count against max_tokens. A small budget (e.g. 150) gets used up by thinking
+# alone and the answer comes back empty. So: keep thinking short, and never
+# give the model fewer than MIN_COMPLETION_TOKENS. The prompts themselves
+# still decide how long the visible answer is.
+LLM_REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "low").strip().lower()
+MIN_COMPLETION_TOKENS = int(os.environ.get("MIN_COMPLETION_TOKENS", "1024"))
+
+
+def _is_reasoning_model(model_name: str) -> bool:
+    return (model_name or "").lower().startswith("openai/gpt-oss")
+
+
+def completion_tokens(requested: int) -> int:
+    """max_tokens to send: the requested size, raised to MIN_COMPLETION_TOKENS."""
+    try:
+        requested = int(requested)
+    except (TypeError, ValueError):
+        requested = 0
+    return max(MIN_COMPLETION_TOKENS, requested)
 
 BEDROCK_MODEL = os.environ.get("bedrockmodel", "amazon.titan-embed-text-v2:0")
 BEDROCK_ACCESS_KEY = os.environ.get("accesskey", "")
@@ -102,13 +123,17 @@ def _get_chat_llm(model_name: str):
     if model_name not in _llm_cache:
         if not GROQ_API_KEY:
             raise ValueError("GROQ_API_KEY is not set. Add it in .env.")
+        extra = {}
+        if _is_reasoning_model(model_name) and LLM_REASONING_EFFORT:
+            extra["reasoning_effort"] = LLM_REASONING_EFFORT
         _llm_cache[model_name] = ChatGroq(
             model=model_name,
             api_key=GROQ_API_KEY,
             temperature=0.0,
             max_retries=1,
+            **extra,
         )
-        print(f"[llm] chat model ready — model={model_name}")
+        print(f"[llm] chat model ready — model={model_name} {extra or ''}".rstrip())
     return _llm_cache[model_name]
 
 

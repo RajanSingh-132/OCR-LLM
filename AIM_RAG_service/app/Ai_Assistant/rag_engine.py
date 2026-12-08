@@ -18,7 +18,7 @@ from typing import Any, Dict, Optional
 
 from langchain_core.prompts import PromptTemplate
 
-from app.embedding_client import get_llm
+from app.embedding_client import completion_tokens, get_llm
 from app.Ai_Assistant.calculation_engine import (
     format_calculation_result_for_context,
     list_formula_catalog_for_prompt,
@@ -121,7 +121,7 @@ def _invoke_llm(
 ) -> str:
     llm = get_llm()
     try:
-        llm_bound = llm.bind(max_tokens=max(32, int(max_tokens)))
+        llm_bound = llm.bind(max_tokens=completion_tokens(max_tokens))
     except Exception:
         llm_bound = llm
     chain = PromptTemplate.from_template(prompt_text) | llm_bound
@@ -150,7 +150,7 @@ def _invoke_llm_stream(
     """
     llm = get_llm()
     try:
-        llm_bound = llm.bind(max_tokens=max(32, int(max_tokens)))
+        llm_bound = llm.bind(max_tokens=completion_tokens(max_tokens))
     except Exception:
         llm_bound = llm
     chain = PromptTemplate.from_template(prompt_text) | llm_bound

@@ -86,6 +86,7 @@ SUPPORTED_DATA_EXTENSIONS = {".json", ".txt"}
 from app.embedding_client import (
     get_models,
     get_llm,
+    completion_tokens,
     get_vision_llm,
     get_vision_model_names,
     LLM_MODEL,
@@ -1338,7 +1339,7 @@ def extract_dynamic_kv_from_pdf_sync(file_path: str = None, file_bytes: bytes = 
                 f"model={LLM_MODEL}, doc_chars={len(extract_vars['text'])}"
             )
             try:
-                llm_bound = llm.bind(max_tokens=4096)
+                llm_bound = llm.bind(max_tokens=completion_tokens(8192))
             except Exception:
                 llm_bound = llm
             response = (prompt | llm_bound).invoke(extract_vars)
