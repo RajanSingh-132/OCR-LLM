@@ -11,7 +11,7 @@ from langchain_core.prompts import PromptTemplate
 
 from app.domains.prompts import DOMAIN_CLASSIFY_PROMPT
 from app.domains.registry import DEFAULT_DOMAIN, DOMAINS
-from app.embedding_client import completion_tokens, get_llm
+from app.embedding_client import get_xai_llm
 from app.Ai_Assistant.config import checkpoint
 
 logger = logging.getLogger("domains.detect")
@@ -77,9 +77,9 @@ def classify_domain_with_llm(
 ) -> Dict[str, Any]:
     """Ask the LLM which collection domain the question belongs to."""
     checkpoint("DOMAIN", "LLM classify", question=(question or "")[:80])
-    llm = get_llm()
+    llm = get_xai_llm()
     try:
-        llm = llm.bind(max_tokens=completion_tokens(120))
+        llm = llm.bind(max_tokens=120)
     except Exception:
         pass
 

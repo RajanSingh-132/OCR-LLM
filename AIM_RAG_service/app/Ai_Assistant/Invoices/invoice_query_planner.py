@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional
 
 from langchain_core.prompts import PromptTemplate
 
-from app.embedding_client import get_llm
+from app.embedding_client import get_planner_llm
 from app.Ai_Assistant.config import checkpoint
 from app.Ai_Assistant.guards import (
     PERIOD_NAMES,
@@ -304,7 +304,7 @@ JSON:"""
 
 
 def _plan_llm(question: str, history: str, schema: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    llm = get_llm()
+    llm = get_planner_llm()
     chain = PromptTemplate.from_template(_PLANNER_PROMPT) | llm
     raw = chain.invoke(
         {

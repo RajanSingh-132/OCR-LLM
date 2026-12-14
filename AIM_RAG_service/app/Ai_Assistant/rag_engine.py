@@ -18,7 +18,7 @@ from typing import Any, Dict, Optional
 
 from langchain_core.prompts import PromptTemplate
 
-from app.embedding_client import completion_tokens, get_llm
+from app.embedding_client import get_xai_llm
 from app.Ai_Assistant.calculation_engine import (
     format_calculation_result_for_context,
     list_formula_catalog_for_prompt,
@@ -119,9 +119,9 @@ def _invoke_llm(
     variables: Dict[str, Any],
     max_tokens: int = 300,
 ) -> str:
-    llm = get_llm()
+    llm = get_xai_llm()
     try:
-        llm_bound = llm.bind(max_tokens=completion_tokens(max_tokens))
+        llm_bound = llm.bind(max_tokens=max_tokens)
     except Exception:
         llm_bound = llm
     chain = PromptTemplate.from_template(prompt_text) | llm_bound
@@ -148,9 +148,9 @@ def _invoke_llm_stream(
     a word once we've seen the whitespace after it, so a word is never split
     across two SSE events.
     """
-    llm = get_llm()
+    llm = get_xai_llm()
     try:
-        llm_bound = llm.bind(max_tokens=completion_tokens(max_tokens))
+        llm_bound = llm.bind(max_tokens=max_tokens)
     except Exception:
         llm_bound = llm
     chain = PromptTemplate.from_template(prompt_text) | llm_bound

@@ -13,7 +13,7 @@ from langchain_core.prompts import PromptTemplate
 from app.domains.lookup import get_lookup_module
 from app.domains.rules import get_domain_rules
 from app.domains.rules.prompts import DOMAIN_INTENT_SUFFIX
-from app.embedding_client import get_llm
+from app.embedding_client import get_xai_llm
 from app.Ai_Assistant.calculation_engine import is_calculation_question
 from app.Ai_Assistant.config import checkpoint
 from app.Ai_Assistant.fuzzy_match import fuzzy_whole_message_match
@@ -147,7 +147,7 @@ def classify_intent_with_llm(
     checkpoint("INTENT", "LLM classify (ambiguous)", domain=active, question=question[:80])
 
     prompt = INTENT_CLASSIFY_PROMPT + "\n" + domain_hint
-    llm = get_llm()
+    llm = get_xai_llm()
     chain = PromptTemplate.from_template(prompt) | llm
     raw = chain.invoke({"question": question, "history": history})
     text = raw.content if hasattr(raw, "content") else str(raw)

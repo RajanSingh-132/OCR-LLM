@@ -85,11 +85,10 @@ SUPPORTED_DATA_EXTENSIONS = {".json", ".txt"}
 
 from app.embedding_client import (
     get_models,
-    get_llm,
-    completion_tokens,
+    get_anthropic_llm,
     get_vision_llm,
     get_vision_model_names,
-    LLM_MODEL,
+    ANTHROPIC_LLM_MODEL,
 )
 from app.mongo_client import get_mongo_collection, _to_python_types
 from app.rag_retrieval import get_vectorstore
@@ -1327,8 +1326,8 @@ def extract_dynamic_kv_from_pdf_sync(file_path: str = None, file_bytes: bytes = 
             print(f"[pdf_extract] extract STOPPED — no text in {source_name}")
             return {"error": f"No text could be extracted from '{source_name}'. The file may be corrupted or empty."}
 
-        # JSON extract: text LLM (LLM_MODEL).
-        llm = get_llm()
+        # JSON extract: Claude Anthropic LLM (ANTHROPIC_LLM_MODEL).
+        llm = get_anthropic_llm()
         prompt = PromptTemplate.from_template(DYNAMIC_EXTRACTION_PROMPT)
         extract_vars = {"text": full_text[:12000]}
 
@@ -1336,16 +1335,16 @@ def extract_dynamic_kv_from_pdf_sync(file_path: str = None, file_bytes: bytes = 
         try:
             print(
                 f"[pdf_extract] LLM JSON extract start — "
-                f"model={LLM_MODEL}, doc_chars={len(extract_vars['text'])}"
+                f"model={ANTHROPIC_LLM_MODEL}, doc_chars={len(extract_vars['text'])}"
             )
             try:
-                llm_bound = llm.bind(max_tokens=completion_tokens(8192))
+                llm_bound = llm.bind(max_tokens=8192)
             except Exception:
                 llm_bound = llm
             response = (prompt | llm_bound).invoke(extract_vars)
             print(
                 f"[pdf_extract] LLM JSON extract done — "
-                f"model={LLM_MODEL}"
+                f"model={ANTHROPIC_LLM_MODEL}"
             )
         except Exception as llm_exc:
             print(f"[pdf_extract] LLM JSON extract FAILED — {llm_exc}")
