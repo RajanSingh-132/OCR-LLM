@@ -138,6 +138,7 @@ def _is_bare_record_token(question: str) -> bool:
     if tok.lower() in {
         "hi", "hello", "hey", "thanks", "thank", "ok", "okay", "yes", "no",
         "order", "orders", "invoice", "invoices", "trip", "trips",
+        "receipt", "receipts",
     }:
         return False
     return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{1,40}", tok))

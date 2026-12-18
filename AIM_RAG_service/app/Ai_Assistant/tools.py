@@ -274,6 +274,18 @@ def execute_tools(
             )
             tools_run.append(name)
 
+        elif name == TOOL_RUN_ANALYTICS and domain == "receipts":
+            from app.Ai_Assistant.Receipts.receipt_analytics import (
+                format_receipt_analytics_for_context,
+                run_receipt_analytics,
+            )
+
+            analytics_payload = run_receipt_analytics(question, entities=entities)
+            context_blocks.append(
+                format_receipt_analytics_for_context(analytics_payload)
+            )
+            tools_run.append(name)
+
         elif name == TOOL_COMPARE:
             tokens = _compare_tokens(entities, question, domain)
             parts = []

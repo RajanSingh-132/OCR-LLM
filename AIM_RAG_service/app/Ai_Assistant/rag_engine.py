@@ -698,6 +698,10 @@ def _answer_order_question_gen(
                         "Please provide the trip number and "
                         "I’ll look it up for you."
                     ),
+                    "receipts": (
+                        "Please provide the receipt number and "
+                        "I’ll look it up for you."
+                    ),
                 }.get(
                     domain,
                     "Please provide the number and I’ll look it up for you.",

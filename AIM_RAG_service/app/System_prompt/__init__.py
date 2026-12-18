@@ -21,6 +21,13 @@ from app.System_prompt.invoice_prompt import (
     INVOICE_LOOKUP_PROMPT,
     INVOICE_SYSTEM_PROMPT,
 )
+from app.System_prompt.receipt_prompt import (
+    RECEIPT_ASK_PROMPT,
+    RECEIPT_CONVERSATION_PROMPT,
+    RECEIPT_GREETING_PROMPT,
+    RECEIPT_LOOKUP_PROMPT,
+    RECEIPT_SYSTEM_PROMPT,
+)
 from app.System_prompt.order_prompt import (
     ORDER_ASK_PROMPT,
     ORDER_CONVERSATION_PROMPT,
@@ -41,6 +48,7 @@ _SYSTEM_BY_DOMAIN = {
     "orders": ORDER_SYSTEM_PROMPT,
     "invoices": INVOICE_SYSTEM_PROMPT,
     "trips": TRIP_SYSTEM_PROMPT,
+    "receipts": RECEIPT_SYSTEM_PROMPT,
 }
 
 _ANSWER_BY_DOMAIN = {
@@ -66,6 +74,14 @@ _ANSWER_BY_DOMAIN = {
         "ask": TRIP_ASK_PROMPT,
         "lookup": TRIP_LOOKUP_PROMPT,
         "greeting": TRIP_GREETING_PROMPT,
+        "formula": "",
+    },
+    "receipts": {
+        "system": RECEIPT_SYSTEM_PROMPT,
+        "conversation": RECEIPT_CONVERSATION_PROMPT,
+        "ask": RECEIPT_ASK_PROMPT,
+        "lookup": RECEIPT_LOOKUP_PROMPT,
+        "greeting": RECEIPT_GREETING_PROMPT,
         "formula": "",
     },
 }
@@ -103,6 +119,11 @@ __all__ = [
     "TRIP_ASK_PROMPT",
     "TRIP_LOOKUP_PROMPT",
     "TRIP_GREETING_PROMPT",
+    "RECEIPT_SYSTEM_PROMPT",
+    "RECEIPT_CONVERSATION_PROMPT",
+    "RECEIPT_ASK_PROMPT",
+    "RECEIPT_LOOKUP_PROMPT",
+    "RECEIPT_GREETING_PROMPT",
     "get_system_prompt",
     "get_domain_answer_prompts",
 ]

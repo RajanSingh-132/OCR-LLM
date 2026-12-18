@@ -6,7 +6,7 @@ Records already in Mongo are NOT re-embedded: the reload matches on
 id + createdon + modifiedon and only embeds what is missing or changed.
 
   python scripts/reset_initial_load.py AFN01680                  # show state only
-  python scripts/reset_initial_load.py AFN01680 --yes            # reset order + trip + invoice
+  python scripts/reset_initial_load.py AFN01680 --yes            # reset order + trip + invoice + receipt
   python scripts/reset_initial_load.py AFN01680 --domain order --yes
   python scripts/reset_initial_load.py --all                     # show every active company
   python scripts/reset_initial_load.py --all --yes               # reset every active company
@@ -23,10 +23,15 @@ if ROOT not in sys.path:
 
 from app.mongo_client import get_mongo_client  # noqa: E402
 from app.sync import catch_up, initial_load  # noqa: E402
-from app.sync import invoice_live_api, order_live_api, trip_live_api  # noqa: E402
+from app.sync import invoice_live_api, order_live_api, receipt_live_api, trip_live_api  # noqa: E402
 from app.tenants.provisioning import list_tenant_databases  # noqa: E402
 
-MODULES = {"order": order_live_api, "trip": trip_live_api, "invoice": invoice_live_api}
+MODULES = {
+    "order": order_live_api,
+    "trip": trip_live_api,
+    "invoice": invoice_live_api,
+    "receipt": receipt_live_api,
+}
 
 
 def _fmt(value) -> str:
@@ -50,7 +55,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Show / reset the 3-month initial load")
     parser.add_argument("codes", nargs="*", help="company codes (= Mongo DB names)")
     parser.add_argument("--all", action="store_true", help="every company database on the Mongo server")
-    parser.add_argument("--domain", choices=["order", "trip", "invoice", "all"], default="all")
+    parser.add_argument("--domain", choices=["order", "trip", "invoice", "receipt", "all"], default="all")
     parser.add_argument("--yes", action="store_true", help="really reset (otherwise only show)")
     args = parser.parse_args()
 

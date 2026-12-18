@@ -5,6 +5,7 @@ from __future__ import annotations
 from app.domains.lookup.base import DomainPrompts, LookupModule, AVAAL_GREETING_PROMPT
 from app.domains.lookup.invoices import lookup as invoice_lookup
 from app.domains.lookup.orders import lookup as order_lookup
+from app.domains.lookup.receipts import lookup as receipt_lookup
 from app.domains.lookup.trips import lookup as trip_lookup
 from app.System_prompt import get_domain_answer_prompts
 
@@ -30,6 +31,13 @@ _MODULES = {
         extract_token=trip_lookup.extract_token,
         is_list_or_status_question=trip_lookup.is_list_or_status_question,
         try_lookup_intent=trip_lookup.try_lookup_intent,
+    ),
+    "receipts": LookupModule(
+        domain="receipts",
+        intent_name=receipt_lookup.INTENT_NAME,
+        extract_token=receipt_lookup.extract_token,
+        is_list_or_status_question=receipt_lookup.is_list_or_status_question,
+        try_lookup_intent=receipt_lookup.try_lookup_intent,
     ),
 }
 

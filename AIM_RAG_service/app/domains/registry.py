@@ -165,6 +165,42 @@ DOMAINS: Dict[str, DomainProfile] = {
             "documentcount",
         ),
     ),
+    "receipts": DomainProfile(
+        name="receipts",
+        label="Receipt",
+        keywords=(
+            r"\breceipts?\b",
+            r"\breceiptnumber\b",
+            r"\breceiptid\b",
+            r"\bpayment\s*method\b",
+            r"\breceipt\s*type\b",
+            r"\breceivable\b",
+        ),
+        strong_keywords=(
+            r"\breceipts?\b",
+            r"\breceiptnumber\b",
+            r"\bR-\d{3,}\b",
+        ),
+        id_fields=("receiptid",),
+        number_fields=("receiptnumber",),
+        sort_fields=("receiptid", "receiptdate", "totalamount"),
+        default_sort="receiptid",
+        list_fields=(
+            "receiptid",
+            "receiptnumber",
+            "customername",
+            "companyname",
+            "totalamount",
+            "outstandingamount",
+            "discountamount",
+            "currencycode",
+            "receiptdate",
+            "paymentmethodname",
+            "receipttypename",
+            "invoicenumbers",
+            "ordernumbers",
+        ),
+    ),
 }
 
 DEFAULT_DOMAIN = "orders"
@@ -183,12 +219,14 @@ ROUTING_HINTS = (
 
 # Request payload `collection` value -> domain (which picks the Mongo
 # collection via app/tenants/mapping.py DEFAULT_COLLECTIONS):
-#   order -> Avaal_order, trip -> Avaal_trip, invoice -> Avaal_invoice.
-# Add payment / receipt here once their domains exist.
+#   order -> Avaal_order, trip -> Avaal_trip, invoice -> Avaal_invoice,
+#   receipt -> Avaal_receipt.
+# Add payment here once its domain exists.
 COLLECTION_TO_DOMAIN: Dict[str, str] = {
     "order": "orders",
     "trip": "trips",
     "invoice": "invoices",
+    "receipt": "receipts",
 }
 
 

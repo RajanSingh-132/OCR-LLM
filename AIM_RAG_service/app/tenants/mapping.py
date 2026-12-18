@@ -20,16 +20,19 @@ DEFAULT_NAMESPACES = {
     "orders": "avaal_orders",
     "invoices": "avaal_invoices",
     "trips": "avaal_trips",
+    "receipts": "avaal_receipts",
 }
 DEFAULT_METADATA_TYPES = {
     "orders": "avaal_order",
     "invoices": "avaal_invoice",
     "trips": "avaal_trip",
+    "receipts": "avaal_receipt",
 }
 DEFAULT_COLLECTIONS = {
     "orders": os.environ.get("AVAAL_COLLECTION_NAME", "Avaal_order"),
     "invoices": os.environ.get("AVAAL_INVOICE_COLLECTION_NAME", "Avaal_invoice"),
     "trips": os.environ.get("AVAAL_TRIPS_COLLECTION_NAME", "Avaal_trip"),
+    "receipts": os.environ.get("AVAAL_RECEIPT_COLLECTION_NAME", "Avaal_receipt"),
 }
 
 # Optional prefix if all tenant DBs share one, e.g. "corp_" -> corp_ABC123
@@ -60,7 +63,7 @@ def pending_tenant_user_message(corporate_id: str) -> str:
 # Written by the live sync (app/sync/initial_load.py) in <tenant DB>.sync_state.
 _SYNC_STATE_COLLECTION = "sync_state"
 # Payload domain ("orders") -> sync domain ("order").
-_SYNC_DOMAIN = {"orders": "order", "trips": "trip", "invoices": "invoice"}
+_SYNC_DOMAIN = {"orders": "order", "trips": "trip", "invoices": "invoice", "receipts": "receipt"}
 # (database, domain) pairs whose first load finished; once ready, always ready.
 _ready: set = set()
 

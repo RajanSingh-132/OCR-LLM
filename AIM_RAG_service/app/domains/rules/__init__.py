@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from app.domains.rules import invoices, orders, trips
+from app.domains.rules import invoices, orders, receipts, trips
 
 if TYPE_CHECKING:
     from app.domains.rules.base import DomainRules
@@ -13,6 +13,7 @@ _RULES = {
     "orders": orders.RULES,
     "invoices": invoices.RULES,
     "trips": trips.RULES,
+    "receipts": receipts.RULES,
 }
 
 

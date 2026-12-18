@@ -5,6 +5,7 @@ Live sync coordinator — ONE daemon that syncs every tenant step by step:
         1. order   -> <corporate_id>.Avaal_order
         2. trip    -> <corporate_id>.Avaal_trip
         3. invoice -> <corporate_id>.Avaal_invoice
+        4. receipt -> <corporate_id>.Avaal_receipt
 
 A tenant's steps always run in that order, and a tenant is finished before
 its worker takes the next tenant from the queue. It never syncs every
@@ -12,8 +13,9 @@ tenant's orders first and then every tenant's trips.
 
   python -m app.sync.live_sync
 
-Run this INSTEAD of order_live_api / trip_live_api / invoice_live_api (those
-remain for syncing one domain by hand). Running both would sync twice.
+Run this INSTEAD of order_live_api / trip_live_api / invoice_live_api /
+receipt_live_api (those remain for syncing one domain by hand). Running both
+would sync twice.
 
 Each cycle:
   1. Tenant list = every company database on the Mongo server (a new
@@ -21,8 +23,10 @@ Each cycle:
      or CORPORATE_IDS if set.
   2. Every tenant goes on one queue, PARALLEL_TENANTS at the same time.
      Bedrock calls across all of them are capped by BEDROCK_MAX_CONCURRENT.
-     Per tenant, per step (order -> trip -> invoice):
-       - initial load not done yet (new DB) -> pageSize 200, all pages
+     Per tenant, per step (order -> trip -> invoice -> receipt):
+       - initial load not done yet (new DB, or a tenant that never had this
+         domain before - e.g. every existing tenant the first time the
+         receipt step is deployed) -> pageSize 200, all pages, last 3 months
        - otherwise                          -> pageSize 15 (+ 6-hourly purge)
   3. Sleep SLEEP_SECONDS after ALL tenants finish, then repeat.
 
@@ -42,14 +46,20 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from app.sync import initial_load, invoice_live_api, order_live_api, trip_live_api
+from app.sync import (
+    initial_load,
+    invoice_live_api,
+    order_live_api,
+    receipt_live_api,
+    trip_live_api,
+)
 from app.sync.tenant_source import resolve_corporate_ids, run_tenant_queue
 
 logger = logging.getLogger("app.sync.live_sync")
 
 # ===================== CONFIG — edit these =====================
 # Steps per tenant, in this exact order.
-STEPS = (order_live_api, trip_live_api, invoice_live_api)
+STEPS = (order_live_api, trip_live_api, invoice_live_api, receipt_live_api)
 # Empty = every active company; put IDs here to test a few by hand.
 CORPORATE_IDS: List[str] = []
 # How many tenants run at the same time (each one still order -> trip -> invoice).

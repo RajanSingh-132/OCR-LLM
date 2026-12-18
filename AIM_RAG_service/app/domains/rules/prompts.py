@@ -42,8 +42,20 @@ analytics for status counts, best/worst distance, country-wise trips.
 Do NOT use order-only analytics (best customer, city-wise orders).
 """
 
+INTENT_RECEIPTS_SUFFIX = """
+Active domain: receipts (Avaal_receipt).
+No status lifecycle and no location/geo fields on a receipt.
+
+Fill filters for customer / company / payment method / currency when present.
+receipt_lookup for a specific receipt number/id (full details).
+list_filter for filtered lists; list_recent for recent/some.
+analytics for best/worst receipt by amount, best/worst customer, period counts.
+Do NOT use order/invoice/trip-only analytics (status counts, country-wise, distance).
+"""
+
 DOMAIN_INTENT_SUFFIX = {
     "orders": INTENT_ORDERS_SUFFIX,
     "invoices": INTENT_INVOICES_SUFFIX,
     "trips": INTENT_TRIPS_SUFFIX,
+    "receipts": INTENT_RECEIPTS_SUFFIX,
 }
